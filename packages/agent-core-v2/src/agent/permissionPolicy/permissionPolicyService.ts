@@ -1,10 +1,6 @@
-import { IInstantiationService, ref, type LiveRef } from "#/_base/di/instantiation";
-import { Service } from "#/_base/di/service";
-import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
-import type { ResolvedToolExecutionHookContext } from '#/agent/toolExecutor/toolHooks';
+import { IInstantiationService } from '#/_base/di/instantiation';
+import { Service } from '#/_base/di/service';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
-import { IFlagService } from '#/app/flag/flag';
-import { AUTO_REVIEW_FLAG_ID } from '#/features/autoReview/flag';
 import { AutoModeApprovePermissionPolicyService } from '#/agent/permissionPolicy/policies/auto-mode-approve';
 import { AutoModeAskUserQuestionDenyPermissionPolicyService } from '#/agent/permissionPolicy/policies/auto-mode-ask-user-question-deny';
 import { BashReadOnlyApprovePermissionPolicyService } from '#/agent/permissionPolicy/policies/bash-read-only';
@@ -13,6 +9,7 @@ import { DefaultToolApprovePermissionPolicyService } from '#/agent/permissionPol
 import { FallbackAskPermissionPolicyService } from '#/agent/permissionPolicy/policies/fallback-ask';
 import { GitControlPathAccessAskPermissionPolicyService } from '#/agent/permissionPolicy/policies/git-control-path-access-ask';
 import { GitCwdWriteApprovePermissionPolicyService } from '#/agent/permissionPolicy/policies/git-cwd-write-approve';
+import { ManagedRulePermissionPolicyService } from '#/agent/permissionPolicy/policies/managed-rule';
 import { SensitiveFileAccessAskPermissionPolicyService } from '#/agent/permissionPolicy/policies/sensitive-file-access-ask';
 import { SessionApprovalHistoryPermissionPolicyService } from '#/agent/permissionPolicy/policies/session-approval-history';
 import { UserConfiguredAllowPermissionPolicyService } from '#/agent/permissionPolicy/policies/user-configured-allow';
@@ -21,12 +18,13 @@ import { UserConfiguredDenyPermissionPolicyService } from '#/agent/permissionPol
 import { YoloModeApprovePermissionPolicyService } from '#/agent/permissionPolicy/policies/yolo-mode-approve';
 import {
   IAgentPermissionPolicyService,
-  type PermissionPolicyEvaluateOptions,
   type PermissionPolicyEvaluation,
 } from './permissionPolicy';
-import type { PermissionPolicy } from "./types";
-import { LifecycleScope } from '#/app/scopes';
-import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
+import type {
+  PermissionPolicy,
+  PermissionPolicyContext,
+  PermissionPolicyEvaluationState,
+} from './types';
 
 export class AgentPermissionPolicyService
   extends Service
@@ -38,15 +36,16 @@ export class AgentPermissionPolicyService
 
   constructor(
     @IInstantiationService private readonly instantiation: IInstantiationService,
-    @IAgentPermissionModeService private readonly modeService: IAgentPermissionModeService,
-    @ref(IBootstrapService) private readonly bootstrap: LiveRef<IBootstrapService>,
-    @ref(IFlagService) private readonly flags: LiveRef<IFlagService>,
+    @IBootstrapService bootstrap: IBootstrapService,
   ) {
     super();
     this.policies = [
+      this.instantiation.createInstance(ManagedRulePermissionPolicyService),
       this.instantiation.createInstance(AutoModeAskUserQuestionDenyPermissionPolicyService),
       this.instantiation.createInstance(UserConfiguredDenyPermissionPolicyService),
-      this.instantiation.createInstance(DangerousCommandAskPermissionPolicyService),
+      ...(bootstrap.args.nonInteractive
+        ? []
+        : [this.instantiation.createInstance(DangerousCommandAskPermissionPolicyService)]),
       this.instantiation.createInstance(AutoModeApprovePermissionPolicyService),
       this.instantiation.createInstance(SessionApprovalHistoryPermissionPolicyService),
       this.instantiation.createInstance(UserConfiguredAskPermissionPolicyService),
@@ -62,26 +61,20 @@ export class AgentPermissionPolicyService
   }
 
   async evaluate(
-    context: ResolvedToolExecutionHookContext,
-    options?: PermissionPolicyEvaluateOptions,
+    context: PermissionPolicyContext,
   ): Promise<PermissionPolicyEvaluation | undefined> {
-    const skipDangerousCommandAsk =
-      this.bootstrap.current?.args.nonInteractive === true &&
-      this.flags.current?.enabled(AUTO_REVIEW_FLAG_ID) !== true &&
-      options?.mode !== 'manual';
+    let fallbackReason: PermissionPolicyEvaluationState['fallbackReason'];
     for (const policy of this.policies) {
-      if (skipDangerousCommandAsk && policy.name === 'dangerous-command-ask') continue;
-      const result = await policy.evaluate(context, options?.mode ?? this.modeService.mode);
-      if (result !== undefined) return { policyName: policy.name, result };
+      const state: PermissionPolicyEvaluationState | undefined =
+        fallbackReason === undefined ? undefined : { fallbackReason };
+      const decision = await policy.evaluate(context, state);
+      if (decision === undefined) continue;
+      if (decision.kind === 'pass') {
+        if (decision.fallbackReason !== undefined) fallbackReason = decision.fallbackReason;
+        continue;
+      }
+      return { policyName: policy.name, result: decision };
     }
     return undefined;
   }
 }
-
-registerScopedService(
-  LifecycleScope.Agent,
-  IAgentPermissionPolicyService,
-  AgentPermissionPolicyService,
-  ScopeActivation.OnScopeCreated,
-  'permissionPolicy',
-);

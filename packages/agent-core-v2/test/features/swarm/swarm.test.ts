@@ -1,35 +1,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { say } from '@moonshot-ai/testkit/model';
+import type { LoopEmitted } from '@moonshot-ai/core/loop/index';
+import { registerAppendLogStore } from '../../persistence/appendLog';
 import { appendContext } from '../../agent/contextMemory/stubs';
-import { makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { CoreLoopEvent } from '#/agent/loop/coreLoopEvent';
+import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 
 import { type IAgentScopeHandle } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
 import { SyncDescriptor } from '#/_base/di/descriptors';
-import { DisposableStore, toDisposable } from '#/_base/di/lifecycle';
+import { DisposableStore } from '#/_base/di/lifecycle';
 import { TestInstantiationService } from '#/_base/di/test';
 import { Event } from '#/_base/event';
 import { ILogService } from '#/_base/log/log';
 import { Error2, ErrorCodes } from '#/errors';
-import { type Model } from '#/provider-catalog/model/catalog';
+import { type Model } from '#/features/providerCatalog/catalog/model/catalog';
 import { stubLog } from '../../_base/log/stubs';
 import { stubAgentContext } from '../../agent/agentContext/stubs';
-import type { ContextInjectionProvider, ContextInjectionResult } from '#/features/reminder/types';
-import { IAgentReminderService } from '#/features/reminder/reminderService';
-import { createReminderStub } from '../reminder/stubs';
-import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { DEFAULT_SWARM_TIMEOUT_MS, SWARM_SECTION } from '#/features/swarm/configSection';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionSwarmService, type SessionSwarmRunResult, type SessionSwarmTask } from '#/features/swarm/session/sessionSwarm';import { IAgentStateService } from '#/agent/state/agentState';
 import { AgentStateService } from '#/agent/state/agentStateService';
-import { ISessionTokenCountingService } from '#/session/tokenCounting/sessionTokenCounting';
+import { ISessionTokenCountingService } from '#/features/tokenCounting/session/sessionTokenCounting';
 import { wrapSystemReminder } from '#/features/reminder/systemReminder';
 import { IAgentSwarmService } from '#/features/swarm/agent/swarm';
 import { AgentSwarmService } from '#/features/swarm/agent/swarmService';
-import SWARM_MODE_ENTER_REMINDER from '../../../src/features/swarm/agent/enter-reminder.md?raw';
 import { swarmKey } from '#/features/swarm/swarmOps';
 import { AgentSwarmToolInputSchema } from '#/features/swarm/tools/agent-swarm/agent-swarm';
+import AGENT_SWARM_DESCRIPTION from '../../../src/features/swarm/tools/agent-swarm/agent-swarm.md?raw';
 import { AgentSwarmTool } from '#/features/swarm/tools/agent-swarm/agentSwarmTool';
+import '#/features/swarm/swarmFeature';
 import { ISessionSubagentService } from '#/session/subagent/subagent';
 import { SessionSubagentService } from '#/session/subagent/subagentService';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
@@ -38,19 +39,14 @@ import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IAgentToolApprovalService } from '#/agent/toolApproval/toolApproval';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
-import type {
-  BeforeExecuteDecision,
-  ResolvedToolExecutionHookContext,
-} from '#/agent/toolExecutor/toolHooks';
+import type { ToolAuthorizationDecision } from '#/agent/permissionPolicy/types';
 import type { ToolCall } from '#human/message';
-import type { ExecutableToolContext } from '#/tool/toolContract';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { AgentToolRegistryService } from '#/agent/toolRegistry/toolRegistryService';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IConfigService } from '#/app/config/config';
 import { normalizeAgentProfile, type AgentProfile } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
-import { AppendLogStore } from '#/persistence/backends/node-fs/appendLogStore';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
@@ -58,25 +54,31 @@ import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
 import { IEventBus } from '#/app/event/eventBus';
 import { EventBusService } from '#/app/event/eventBusService';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
-import { AgentStatusUpdated } from '#/agent/usage/usageEvents';
+import { AgentStatusUpdated } from '#/features/usage/agent/usageEvents';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 
-import { executeTool } from '../../tools/fixtures/execute-tool';
+import {
+  prepareNativeTool,
+  runNativeTool as executeTool,
+  runNativeToolUnchecked,
+  runPreparedNativeTool,
+  type TestNativeToolContext,
+} from '../../tools/fixtures/execute-tool';
 import {
   registerTestAgentWire,
   registerTestEventDispatcher,
   restoreTestEventDispatcher,
   testWireScope,
 } from '../../wire/stubs';
-import { stubLoopWithHooks, type StubLoop } from '../../agent/loop/stubs';
-import { stubToolExecutorEvents, type ToolExecutorEventStubs } from '../../agent/toolExecutor/stubs';
-import { createTestAgent } from '../../harness';
-import { IProviderCatalogService } from '#/provider-catalog/providerCatalogService';
+import { runWillBeginStepHooks, stubLoopWithHooks, type StubLoop } from '../../agent/loop/stubs';
+import { stubToolExecutorEvents, type TestToolHookContext, type ToolExecutorEventStubs } from '../../agent/toolExecutor/stubs';
+import { testkitAgentFixtures, type TestkitAgentFixtures } from '../../harness';
+import { IProviderCatalogService } from '#/features/providerCatalog/catalog/providerCatalogService';
 
 const signal = new AbortController().signal;
 
 async function runInjectionBoundary(loop: IAgentLoopService): Promise<void> {
-  await loop.hooks.onWillBeginStep.run({ turnId: 0, step: 1, firstStepOfTurn: true, signal });
+  await runWillBeginStepHooks(loop as StubLoop, true);
 }
 
 function messageText(message: ContextMessage | undefined): string {
@@ -99,7 +101,7 @@ function swarmReminder(
 function context<Input>(
   args: Input,
   toolCallId = 'call_swarm',
-): ExecutableToolContext & { readonly args: Input } {
+): TestNativeToolContext<Input> {
   return { turnId: 0, toolCallId, args, signal };
 }
 
@@ -107,14 +109,14 @@ function toolCall(name: string, id: string): ToolCall {
   return { type: 'function', id, name, arguments: '{}' };
 }
 
-function hookContext(toolCalls: ToolCall[]): ResolvedToolExecutionHookContext {
+function hookContext(toolCalls: ToolCall[]): TestToolHookContext {
   return {
     turnId: 0,
     signal,
     toolCall: toolCalls[0]!,
     toolCalls,
     args: {},
-    execution: { approvalRule: toolCalls[0]!.name, execute: async () => ({ output: '' }) },
+    execution: { approvalRule: toolCalls[0]!.name },
   };
 }
 
@@ -243,7 +245,6 @@ function realSubagents(
     handleOf: (agentId: string) => (agentId === callerHandle.id ? callerHandle : undefined),
     list: () => [stubAgentContext(callerHandle.id, 1)],
     remove: async () => {},
-    broadcastPermissionMode: () => {},
   } as unknown as IAgentLifecycleService;
   const modelCatalog = {
     _serviceBrand: undefined,
@@ -290,59 +291,11 @@ describe('AgentSwarmService', () => {
       recordTruncation: () => {},
     } as unknown as ISessionTokenCountingService);
     ix.stub(IFileSystemStorageService, new InMemoryStorageService());
-    ix.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
+    registerAppendLogStore(ix);
     loop = stubLoopWithHooks();
     ix.stub(IAgentLoopService, loop);
     ix.set(IAgentStateService, new AgentStateService());
     ix.set(IAgentToolRegistryService, new SyncDescriptor(AgentToolRegistryService));
-    let provider: ContextInjectionProvider | undefined;
-    const reminder = createReminderStub({
-      register: (_variant, value) => {
-        provider = value as ContextInjectionProvider;
-        return toDisposable(() => { provider = undefined; });
-      },
-    });
-    ix.stub(IAgentReminderService, reminder);
-    loop.hooks.onWillBeginStep.register('test-reminder', async ({ firstStepOfTurn }, next) => {
-      const context = ix.get(IAgentLoopService);
-      const history = context.history();
-      const positions = history.flatMap((message, index) =>
-        message.origin?.kind === 'injection' && message.origin.variant === 'swarm_mode' ? [index] : [],
-      );
-      const lastInjectedAt = positions.at(-1) ?? null;
-      const lastInjection = lastInjectedAt === null ? undefined : history[lastInjectedAt];
-      const value = await provider?.({
-        injectedPositions: positions,
-        lastInjectedAt,
-        lastInjection,
-        lastDisclosure: lastInjection?.origin?.kind === 'injection'
-          ? lastInjection.origin.disclosure
-          : undefined,
-        isNewTurn: firstStepOfTurn,
-      });
-      if (value !== undefined) {
-        const result: ContextInjectionResult =
-          typeof value === 'object' && !Array.isArray(value) && 'content' in value
-            ? value
-            : { content: value };
-        if (typeof result.content === 'string') {
-          const message: ContextMessage = {
-            role: 'user',
-            content: [{ type: 'text', text: wrapSystemReminder(result.content) }],
-            origin: { kind: 'injection', variant: 'swarm_mode', disclosure: result.disclosure },
-          };
-          const start = context.history().length;
-          appendContext(context, message);
-          await ix.get(IEventDispatcher).dispatch(new ContextSpliced({
-            agentId: 'test-agent',
-            start,
-            deleteCount: 0,
-            messages: [message],
-          }));
-        }
-      }
-      await next();
-    });
     ix.stub(ISessionSwarmService, {
       getSwarmItem: async () => undefined,
       run: async () => [],
@@ -350,6 +303,9 @@ describe('AgentSwarmService', () => {
     });
     executorEvents = stubToolExecutorEvents();
     permissionGateRan = false;
+    disposables.add(executorEvents.executor.registerPermitting(() => {
+      permissionGateRan = true;
+    }));
     ix.stub(IAgentToolExecutorService, executorEvents.executor);
     formatDenyMessage = vi.fn((message: string) => message);
     ix.stub(IAgentToolApprovalService, { formatDenyMessage });
@@ -365,13 +321,8 @@ describe('AgentSwarmService', () => {
   afterEach(() => disposables.dispose());
 
   async function fire(
-    ctx: ResolvedToolExecutionHookContext,
-  ): Promise<BeforeExecuteDecision | undefined> {
-    disposables.add(
-      executorEvents.executor.registerLegacyStarting(() => {
-        permissionGateRan = true;
-      }),
-    );
+    ctx: TestToolHookContext,
+  ): Promise<ToolAuthorizationDecision | undefined> {
     for (const hook of loop.batchStartingHooks) {
       const decision = await hook({
         turnId: ctx.turnId,
@@ -380,7 +331,8 @@ describe('AgentSwarmService', () => {
       }, ctx.signal);
       if (decision?.blocked !== undefined) {
         return {
-          veto: {
+          kind: 'deny',
+          result: {
             output: decision.blocked.message ?? decision.blocked.reason,
             isError: true,
           },
@@ -427,83 +379,33 @@ describe('AgentSwarmService', () => {
     ]);
   });
 
-  it('delivers enter guidance at the first step after manual swarm mode becomes active', async () => {
+  it('auto-exits task-triggered swarm mode only when an activated core turn ends', () => {
     const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentLoopService);
+    const bus = ix.get(IEventBus);
+    const agent = ix.get(IAgentScopeContext).agentContext;
+    const emit = (event: LoopEmitted) =>
+      bus.publish(new CoreLoopEvent({ agentId: agent.agentId, event }), agent);
+
+    swarm.enter('task');
+    emit({ type: 'turn.started', turnId: 0, trigger: 'normal' });
+    emit({
+      type: 'turn.ended',
+      turnId: 0,
+      outcome: { type: 'blocked', at: 'turn.starting', cause: { by: 'prompt', reason: 'blocked' } },
+    });
+    emit({ type: 'prompt.canceled', promptId: 'p1', canceled: true, startingTurnId: 1 });
+    emit({ type: 'turn.ended', turnId: 1, outcome: { type: 'aborted' } });
+    expect(swarm.isActive).toBe(true);
+
+    emit({ type: 'turn.started', turnId: 2, trigger: 'normal' });
+    emit({ type: 'step.started', turnId: 2, step: 1, stepId: 's2' });
+    emit({ type: 'turn.ended', turnId: 2, outcome: { type: 'done' } });
+    expect(swarm.isActive).toBe(false);
 
     swarm.enter('manual');
-    expect(context.history()).toHaveLength(0);
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-
-    const reminder = context.history().at(-1);
-    expect(reminder?.origin).toEqual({
-      kind: 'injection',
-      variant: 'swarm_mode',
-      disclosure: { kind: 'swarm_mode', state: 'active' },
-    });
-    expect(context.history()).toHaveLength(1);
-  });
-
-  it('delivers enter guidance only once while the same activation stays active', async () => {
-    const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentLoopService);
-
-    swarm.enter('manual');
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-
-    expect(context.history()).toHaveLength(1);
-  });
-
-  it('keeps history on exit and delivers once for each new activation', async () => {
-    const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentLoopService);
-
-    swarm.enter('manual');
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-    swarm.exit();
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-
-    expect(context.history()).toHaveLength(1);
-    expect(context.history()[0]?.origin).toMatchObject({
-      kind: 'injection',
-      variant: 'swarm_mode',
-      disclosure: { kind: 'swarm_mode', state: 'active' },
-    });
-
-    swarm.enter('manual');
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-
-    expect(context.history()).toHaveLength(2);
-    expect(context.history()[1]?.origin).toMatchObject({
-      kind: 'injection',
-      variant: 'swarm_mode',
-      disclosure: { kind: 'swarm_mode', state: 'active' },
-    });
-
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-    expect(context.history()).toHaveLength(2);
-  });
-
-  it('keeps enter guidance when a later context message makes it non-trailing', async () => {
-    const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentLoopService);
-
-    swarm.enter('manual');
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-    appendContext(context,{
-      role: 'user',
-      content: [{ type: 'text', text: 'later prompt' }],
-      origin: { kind: 'user' },
-    });
-    swarm.exit();
-
-    expect(context.history()).toHaveLength(2);
-    expect(context.history()[0]?.origin).toMatchObject({
-      kind: 'injection',
-      variant: 'swarm_mode',
-    });
-    expect(messageText(context.history()[1])).toBe('later prompt');
+    emit({ type: 'step.started', turnId: 3, step: 1, stepId: 's3' });
+    emit({ type: 'turn.ended', turnId: 3, outcome: { type: 'done' } });
+    expect(swarm.isActive).toBe(true);
   });
 
   it('refuses the tool trigger so only the user can turn swarm mode on', async () => {
@@ -548,73 +450,27 @@ describe('AgentSwarmService', () => {
     expect(ix.get(IAgentStateService).get(swarmKey)).toBe('manual');
   });
 
-  it('does not duplicate the enter guidance on resume while it is still live in history', async () => {
+  it('replays sessions that recorded a legacy enter reminder as plain history', async () => {
     const swarm = ix.get(IAgentSwarmService);
     const context = ix.get(IAgentLoopService);
+    const legacyReminder = swarmReminder('Legacy swarm enter reminder.');
     await restoreTestEventDispatcher(
       ix.get(IEventDispatcher),
       ix.get(IAppendLogStore),
       testWireScope('wire', 'swarm-test'),
       [
         { type: 'swarm_mode.enter', trigger: 'manual' },
-        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
-      ],
-    );
-    appendContext(context, swarmReminder(SWARM_MODE_ENTER_REMINDER));
-
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-
-    expect(swarm.isActive).toBe(true);
-    expect(context.history()).toHaveLength(1);
-  });
-
-  it('replays exit by preserving the enter reminder without injecting exit guidance', async () => {
-    const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentLoopService);
-    await restoreTestEventDispatcher(
-      ix.get(IEventDispatcher),
-      ix.get(IAppendLogStore),
-      testWireScope('wire', 'swarm-test'),
-      [
-        { type: 'swarm_mode.enter', trigger: 'manual' },
-        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
+        { type: 'context.append_message', message: legacyReminder },
         { type: 'swarm_mode.exit' },
       ],
     );
-    appendContext(context, swarmReminder(SWARM_MODE_ENTER_REMINDER));
+    appendContext(context, legacyReminder);
 
     await runInjectionBoundary(ix.get(IAgentLoopService));
 
     expect(swarm.isActive).toBe(false);
     expect(context.history()).toHaveLength(1);
-    expect(messageText(context.history()[0])).toBe(wrapSystemReminder(SWARM_MODE_ENTER_REMINDER));
-  });
-
-  it('delivers once after replay when a new activation is still pending', async () => {
-    const swarm = ix.get(IAgentSwarmService);
-    const context = ix.get(IAgentLoopService);
-    await restoreTestEventDispatcher(
-      ix.get(IEventDispatcher),
-      ix.get(IAppendLogStore),
-      testWireScope('wire', 'swarm-test'),
-      [
-        { type: 'swarm_mode.enter', trigger: 'manual' },
-        { type: 'context.append_message', message: swarmReminder(SWARM_MODE_ENTER_REMINDER) },
-        { type: 'swarm_mode.exit' },
-        { type: 'swarm_mode.enter', trigger: 'manual' },
-      ],
-    );
-    appendContext(context, swarmReminder(SWARM_MODE_ENTER_REMINDER));
-
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-
-    expect(swarm.isActive).toBe(true);
-    expect(context.history()).toHaveLength(2);
-    expect(messageText(context.history()[1])).toBe(wrapSystemReminder(SWARM_MODE_ENTER_REMINDER));
-
-    await runInjectionBoundary(ix.get(IAgentLoopService));
-    expect(context.history()).toHaveLength(2);
+    expect(messageText(context.history()[0])).toBe(wrapSystemReminder('Legacy swarm enter reminder.'));
   });
 
   it('dispatch persists enter/exit records and replay rebuilds the trigger (silent)', async () => {
@@ -640,7 +496,7 @@ describe('AgentSwarmService', () => {
 
     const ix2 = disposables.add(new TestInstantiationService());
     ix2.stub(IFileSystemStorageService, new InMemoryStorageService());
-    ix2.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
+    registerAppendLogStore(ix2);
     registerTestAgentWire(ix2, testWireScope('wire', 'swarm-replay'), {
       log: ix2.get(IAppendLogStore),
     });
@@ -663,7 +519,8 @@ describe('AgentSwarmService', () => {
     );
 
     expect(decision).toEqual({
-      veto: {
+      kind: 'deny',
+      result: {
         output: expect.stringContaining('one swarm at a time'),
         isError: true,
       },
@@ -679,7 +536,8 @@ describe('AgentSwarmService', () => {
     );
 
     expect(decision).toEqual({
-      veto: {
+      kind: 'deny',
+      result: {
         output: expect.stringContaining('must be the only tool call'),
         isError: true,
       },
@@ -717,51 +575,6 @@ describe('AgentSwarmService', () => {
     expect(decision).toBeUndefined();
     expect(permissionGateRan).toBe(true);
     expect(formatDenyMessage).not.toHaveBeenCalled();
-  });
-});
-
-describe('swarm context reconciliation', () => {
-  it('delivers one reminder before the first request and preserves it across turns and exit', async () => {
-    const ctx = createTestAgent();
-    try {
-      await ctx.restorePersisted();
-      const swarm = ctx.get(IAgentSwarmService);
-      const reminders = () => ctx.contextData().history.filter(
-        (message) =>
-          message.origin?.kind === 'injection' && message.origin.variant === 'swarm_mode',
-      );
-      const guidance = 'The user may send tasks that require a large number of parallel subagents.';
-
-      swarm.enter('manual');
-      expect(reminders()).toHaveLength(0);
-      ctx.mockNextResponse({ type: 'text', text: 'first answer' });
-      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'first prompt' }] });
-      await ctx.untilTurnEnd();
-
-      const firstInput = JSON.stringify(ctx.llmCalls.at(-1));
-      const reminderAt = firstInput.indexOf(guidance);
-      const promptAt = firstInput.indexOf('first prompt');
-      expect(promptAt).toBeGreaterThanOrEqual(0);
-      expect(reminderAt).toBeGreaterThan(promptAt);
-      expect(reminders()).toHaveLength(1);
-
-      ctx.mockNextResponse({ type: 'text', text: 'second answer' });
-      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'second prompt' }] });
-      await ctx.untilTurnEnd();
-
-      expect(JSON.stringify(ctx.llmCalls.at(-1)).split(guidance)).toHaveLength(2);
-      expect(reminders()).toHaveLength(1);
-
-      swarm.exit();
-      ctx.mockNextResponse({ type: 'text', text: 'third answer' });
-      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'third prompt' }] });
-      await ctx.untilTurnEnd();
-
-      expect(JSON.stringify(ctx.llmCalls.at(-1))).not.toContain('Swarm Mode has ended.');
-      expect(reminders()).toHaveLength(1);
-    } finally {
-      await ctx.dispose();
-    }
   });
 });
 
@@ -871,7 +684,7 @@ describe('AgentSwarmTool', () => {
         swarmIndex: 1,
         swarmItem: 'src/a.ts',
         runInBackground: false,
-        signal,
+        signal: expect.any(AbortSignal),
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
         plan: { profileName: 'explore', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined },
       },
@@ -890,7 +703,7 @@ describe('AgentSwarmTool', () => {
         swarmIndex: 2,
         swarmItem: 'src/b.ts',
         runInBackground: false,
-        signal,
+        signal: expect.any(AbortSignal),
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
         plan: { profileName: 'explore', model: 'provider/fast', modelSource: 'secondary_pool', thinking: undefined },
       },
@@ -907,25 +720,26 @@ describe('AgentSwarmTool', () => {
     expect(result.isError).toBeUndefined();
   });
 
-  it('does not expose permission rule argument matching', () => {
+  it('does not expose permission rule argument matching', async () => {
     const host = mockSwarmHost();
     const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
-    const execution = tool.resolveExecution({
+    const preparation = await prepareNativeTool(tool, {
       description: 'Review files',
       prompt_template: 'Review {{item}}',
       items: ['src/a.ts', 'src/b.ts'],
     });
 
-    expect(execution.isError).toBeUndefined();
-    if (execution.isError === true) throw new Error('expected a successful execution');
-    expect(execution.approvalRule).toBe('AgentSwarm');
-    expect(execution.matchesRule).toBeUndefined();
+    expect(preparation?.type).toBe('execute');
+    expect(preparation?.prepared.approvalRule).toBe('AgentSwarm');
+    expect(preparation?.prepared.matchesRule).toBeUndefined();
   });
 
   it('rejects the call without starting subagents while swarm mode is off', async () => {
     const host = mockSwarmHost();
     const swarmMode = mockSwarmMode(false);
     const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
+
+    expect(tool.description).toBe(AGENT_SWARM_DESCRIPTION);
 
     const result = await executeTool(
       tool,
@@ -936,7 +750,7 @@ describe('AgentSwarmTool', () => {
       }),
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       isError: true,
       output: expect.stringContaining('Swarm mode is off, so AgentSwarm did not run'),
     });
@@ -954,15 +768,16 @@ describe('AgentSwarmTool', () => {
     const host = mockSwarmHost();
     const swarmMode = mockSwarmMode();
     const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
-    const execution = tool.resolveExecution({
+    const args = {
       description: 'Review files',
       prompt_template: 'Review {{item}}',
       items: ['src/a.ts', 'src/b.ts'],
-    });
-    if (execution.isError === true) throw new Error('expected a runnable execution');
+    };
+    const preparation = await prepareNativeTool(tool, args);
+    if (preparation === undefined || preparation.type !== 'execute') throw new Error('expected a runnable preparation');
 
     swarmMode.isActive = false;
-    const result = await execution.execute(context({}));
+    const result = await runPreparedNativeTool(tool, preparation, context(args));
 
     expect(result.isError).toBe(true);
     expect(result.output).toContain('Swarm mode is off, so AgentSwarm did not run');
@@ -973,6 +788,20 @@ describe('AgentSwarmTool', () => {
     const host = mockSwarmHost();
     const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
     expect(tool.description).toContain('{{item}}');
+  });
+
+  it('keeps the static description across swarm mode changes', () => {
+    const host = mockSwarmHost();
+    const swarmMode = mockSwarmMode(false);
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), swarmMode, stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
+    const initial = tool.description;
+    expect(initial).toBe(AGENT_SWARM_DESCRIPTION);
+
+    swarmMode.isActive = true;
+    expect(tool.description).toBe(initial);
+
+    swarmMode.isActive = false;
+    expect(tool.description).toBe(initial);
   });
 
   it('uses the persisted caller allowlist instead of the current catalog profile', async () => {
@@ -1010,16 +839,27 @@ describe('AgentSwarmTool', () => {
     expect(host.swarmService.run).not.toHaveBeenCalled();
   });
 
+  it('rejects more than 128 items at schema validation and at the execution guard', async () => {
+    const host = mockSwarmHost();
+    const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
+    const input = {
+      description: 'Review files',
+      prompt_template: 'Review {{item}}',
+      items: Array.from({ length: 129 }, (_, index) => `src/${String(index + 1)}.ts`),
+    };
+
+    const rejected = await executeTool(tool, context(input));
+    expect(rejected.isError).toBe(true);
+    expect(rejected.output).toContain('must NOT have more than 128 items');
+
+    const result = await runNativeToolUnchecked(tool, context(input));
+    expect(result.output).toBe('AgentSwarm supports at most 128 subagents.');
+    expect(result.isError).toBe(true);
+    expect(host.swarmService.run).not.toHaveBeenCalled();
+  });
+
   it('rejects invalid launch shapes at execution time', async () => {
     const cases = [
-      {
-        input: {
-          description: 'Review files',
-          prompt_template: 'Review {{item}}',
-          items: Array.from({ length: 129 }, (_, index) => `src/${String(index + 1)}.ts`),
-        },
-        output: 'AgentSwarm supports at most 128 subagents.',
-      },
       {
         input: {
           description: 'Review one file',
@@ -1058,7 +898,7 @@ describe('AgentSwarmTool', () => {
       const host = mockSwarmHost();
       const tool = new AgentSwarmTool(host.swarmService, makeAgentScopeContext({ agentId: host.callerAgentId, agentScope: '' }), mockSwarmMode(), stubConfig(), realSubagents(stubSwarmCatalog(), stubConfig(), stubCallerProfile()));
 
-      const result = await executeTool(tool, context(testCase.input));
+      const result = await runNativeToolUnchecked(tool, context(testCase.input));
 
       expect(result.output).toBe(testCase.output);
       expect(result.isError).toBe(true);
@@ -1137,7 +977,7 @@ describe('AgentSwarmTool', () => {
         swarmItem: 'src/old-a.ts',
         runInBackground: false,
         resumeAgentId: 'agent-old-1',
-        signal,
+        signal: expect.any(AbortSignal),
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
       },
       {
@@ -1157,7 +997,7 @@ describe('AgentSwarmTool', () => {
         swarmItem: 'src/old-b.ts',
         runInBackground: false,
         resumeAgentId: 'agent-old-2',
-        signal,
+        signal: expect.any(AbortSignal),
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
       },
       {
@@ -1175,7 +1015,7 @@ describe('AgentSwarmTool', () => {
         swarmIndex: 3,
         swarmItem: 'src/new.ts',
         runInBackground: false,
-        signal,
+        signal: expect.any(AbortSignal),
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
         plan: { profileName: 'explore', model: 'mock-model', modelSource: 'inherited', thinking: 'off' },
       },
@@ -1242,7 +1082,7 @@ describe('AgentSwarmTool', () => {
         swarmItem: 'src/old-a.ts',
         runInBackground: false,
         resumeAgentId: 'agent-old-1',
-        signal,
+        signal: expect.any(AbortSignal),
         timeout: DEFAULT_SWARM_TIMEOUT_MS,
       },
     ] }));
@@ -1503,4 +1343,73 @@ describe('AgentSwarmTool', () => {
     expect(result.isError).toBeUndefined();
   });
 
+});
+
+const swarmToolSelectTest = it.extend<TestkitAgentFixtures>(testkitAgentFixtures());
+
+describe('AgentSwarm tool schema stability', () => {
+  for (const dynamicallyLoadedTools of [false, true]) {
+    swarmToolSelectTest(
+      `keeps AgentSwarm description unchanged and emits no tool_update_pending across mid-session swarm toggles (dynamic tools: ${String(dynamicallyLoadedTools)})`,
+      async ({ agent, model }) => {
+        agent.configure({
+          modelCapabilities: {
+            image_in: false,
+            video_in: false,
+            audio_in: false,
+            thinking: false,
+            tool_use: true,
+            maxContextSize: 128_000,
+            dynamically_loaded_tools: dynamicallyLoadedTools,
+          },
+        });
+        await agent.restorePersisted();
+        await agent.rpc.setPermission({ mode: 'yolo' });
+        const swarm = agent.get(IAgentSwarmService);
+        const registry = agent.get(IAgentToolRegistryService);
+        const loop = agent.get(IAgentLoopService);
+        const liveDescription = () =>
+          registry.list().find((tool) => tool.name === 'AgentSwarm')?.description;
+
+        model.script(say('first'));
+        await agent.rpc.prompt({ input: [{ type: 'text', text: 'first turn' }] });
+        await agent.untilTurnEnd();
+
+        const firstDescription = model.requests('main')[0]?.view.tools
+          .find((tool) => tool.name === 'AgentSwarm')?.description;
+        expect(firstDescription).toBe(AGENT_SWARM_DESCRIPTION);
+        expect(swarm.isActive).toBe(false);
+
+        swarm.enter('manual');
+        expect(swarm.isActive).toBe(true);
+        expect(liveDescription()).toBe(firstDescription);
+
+        model.script(say('second'));
+        await agent.rpc.prompt({ input: [{ type: 'text', text: 'second turn' }] });
+        await agent.untilTurnEnd();
+
+        swarm.exit();
+        expect(swarm.isActive).toBe(false);
+        expect(liveDescription()).toBe(firstDescription);
+
+        model.script(say('third'));
+        await agent.rpc.prompt({ input: [{ type: 'text', text: 'third turn' }] });
+        await agent.untilTurnEnd();
+
+        const requests = model.requests('main');
+        expect(requests).toHaveLength(3);
+        for (const request of requests) {
+          expect(request.view.tools.find((tool) => tool.name === 'AgentSwarm')?.description)
+            .toBe(firstDescription);
+          expect(request.rawBody).not.toContain('has an update, but the update is not applied');
+        }
+        expect(
+          loop.history().filter(
+            (message) =>
+              message.origin?.kind === 'injection' && message.origin.variant === 'tool_update_pending',
+          ),
+        ).toHaveLength(0);
+      },
+    );
+  }
 });

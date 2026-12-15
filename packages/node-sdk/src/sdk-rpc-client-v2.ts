@@ -97,15 +97,12 @@
  *   and auth-status shapes are field-identical between the engines.
  * - `listMcpServers` / `getMcpStartupMetrics` / `reconnectMcpServer` /
  *   `addSessionMcpServer` →
- *   the seeded `ISessionMcpHandle.connectionManager` through the session
- *   scope (no klient facade exists) — one shared manager per workspace
- *   `Program`; the v2 `McpServerEntry` is field-identical with v1's
- *   `McpServerInfo`.
+ *   the session scope's `SessionMcpService` (no klient facade exists);
+ *   the v2 `McpServerEntry` is field-identical with v1's `McpServerInfo`.
  *   `reconnectMcpServer` with an explicit config and `addSessionMcpServer`
- *   ride the manager's upserting `connect`; both reject sessions whose
- *   handle is a merged ephemeral-server view (no `connect` on it), and an
- *   unpersisted add is visible to sibling sessions of the workspace (the v2
- *   manager has no session-local `caller` scope).
+ *   ride `SessionMcpService.upsertServer` on a session-owned runtime
+ *   source; both reject sessions created with ephemeral `caller` servers,
+ *   and an unpersisted upsert stays scoped to its own session.
  * - `onEvent` / `receiveEvent` → the base class registries, fed by a
  *   per-live-session wiring (`src/v2/session-wiring.ts`) that subscribes
  *   every live agent's `IEventBus` and translates each `DomainEvent` back
@@ -144,13 +141,14 @@ import { IEventDispatcher } from '@moonshot-ai/agent-core-v2/state/eventDispatch
 import { historyEntryFromContext } from '@moonshot-ai/agent-core-v2/agent/loop/history';
 import { agentTaskInfo } from '@moonshot-ai/agent-core-v2/agent/task/handler';
 import type { PromptPredictionCancelReason } from '@moonshot-ai/agent-core-v2/features/promptPrediction/promptPrediction';
-import { McpConnectionManager } from '@moonshot-ai/agent-core-v2/mcpCore/connection-manager';
+import { AgentStatusUpdated } from '@moonshot-ai/agent-core-v2/features/usage/agent/usageEvents';
 import { ITowerRateLimitService } from '@moonshot-ai/agent-core-v2/features/tower/towerRateLimit';
-import { readTowerStatusSummary } from '@moonshot-ai/agent-core-v2/features/tower/tools/status/statusReader';
+import { readTowerStatusSummary } from '@moonshot-ai/agent-core-v2/features/tower/sandbox/ops/statusReader';
 import { loadMcpServers } from '@moonshot-ai/agent-core-v2/app/mcpConfig/configLoader';
 import { IGitService } from '@moonshot-ai/agent-core-v2/app/git/git';
-import { IWorktreeService } from '@moonshot-ai/agent-core-v2/app/worktree/worktree';
-import { fsSuggestRequestSchema } from '@moonshot-ai/agent-core-v2/project/projectFs/fs';
+import { IWorktreeService } from '@moonshot-ai/agent-core-v2/features/worktree/app/worktree';
+import type { FsSuggestRequest, FsSuggestResponse, FsSuggestStreamEvent } from '@moonshot-ai/agent-core-v2/project/projectFs/fs';
+import { ProjectFsService } from '@moonshot-ai/agent-core-v2/project/projectFs/fsService';
 import { ILogService } from '@moonshot-ai/agent-core-v2/_base/log/log';
 import { IAppendLogStore } from '@moonshot-ai/agent-core-v2/persistence/interface/appendLogStore';
 import { ISessionLockService } from '@moonshot-ai/agent-core-v2/persistence/interface/sessionLock';
@@ -188,7 +186,10 @@ import {
   type HostUiCapability,
   IAgentTowerService,
   IBootstrapService,
+  visibilityClientKind,
+  type Page,
   IConfigService,
+  IOAuthService,
   IEventService,
   IFeedbackService,
   IFlagService,
@@ -205,6 +206,7 @@ import {
   ISessionInitService,
   ISessionManager,
   ISessionMcpHandle,
+  SessionMcpService,
   ISessionMetadata,
   ISessionSkillCatalog,
   IAgentTodoService,
@@ -224,6 +226,7 @@ import {
   programForSession,
   environmentEntryInfo,
   snapshotAgentEnvironmentBinding,
+  sessionWorktreeProperties,
   reloadProgramForSession,
   resumeSessionById,
   sessionDirOf,
@@ -255,6 +258,8 @@ import {
   type SessionSummary as V2SessionSummary,
   type ProjectInstance,
   type ProjectInstanceLease,
+  type ClientKind,
+  IImageLimitsService,
 } from '@moonshot-ai/agent-core-v2';
 import {
   RPCError,
@@ -267,15 +272,16 @@ import {
 } from '@moonshot-ai/klient';
 import { RegistryImportError } from '#/catalog';
 import { createKlient } from '@moonshot-ai/klient/memory';
-import { assertKimiHostIdentity, createKimiDefaultHeaders } from '@moonshot-ai/kimi-code-oauth';
+import { assertKimiHostIdentity, createKimiDefaultHeaders } from '@moonshot-ai/kimi-code-account';
 import { RemoteEnvironmentProviderFactory } from '@moonshot-ai/agent-core-v2/remote';
 
-import type { FeedbackSubmitInput } from '@moonshot-ai/agent-core-v2/app/auth/feedback';
-import { KimiAuthFacade } from '#/auth';
+import type { FeedbackSubmitInput } from '@moonshot-ai/agent-core-v2/features/feedback/feedback';
+import { KimiAuthFacade, type KimiAuthIdentityChange } from '#/auth';
+import { engineAuthConfigStore } from '#/v2/auth-config-store';
 import { ensureConfigFile, HookDefSchema } from '#/config/index';
 import type { AgentContextData } from '#/context';
 import { ErrorCodes, isKimiErrorCode, KimiError, type KimiErrorCode } from '#/errors';
-import type { ExperimentalFeatureState } from '#/flag';
+import type { BetaMasterSwitchState, ExperimentalFeatureState } from '#/flag';
 import { KimiHarness } from '#/kimi-harness';
 import type { BeginGlobalMcpServerAuthResult } from '#/mcp';
 import { noopTelemetryClient } from '#/telemetry';
@@ -283,8 +289,10 @@ import {
   SDKRpcClientBase,
   type ActivatePluginCommandRpcInput,
   type ActivateSkillRpcInput,
+  type CancelRpcInput,
   type ConfigSectionChange,
   type ImportContextRpcInput,
+  type MoveSessionRpcInput,
   type ReconnectMcpServerRpcInput,
   type ReloadSessionRpcInput,
   type RunCommandRpcInput,
@@ -310,6 +318,7 @@ import type {
   CapabilityInstallOptions,
   CapabilityStatus,
   CompactOptions,
+  CompactResult,
   ConfigDiagnostics,
   CreateGoalInput,
   EditGoalObjectiveInput,
@@ -363,6 +372,8 @@ import type {
   GitStatusSummary,
   SuggestFilesInput,
   SuggestFilesResult,
+  SuggestFilesStreamEvent,
+  SuggestFilesStreamInput,
   TelemetryClient,
   Unsubscribe,
   UploadFileOptions,
@@ -399,7 +410,15 @@ import type {
   WorktreeListing,
   WorktreeRemovalCheck,
 } from '#/worktree';
-import { IProviderCatalogService } from '@moonshot-ai/agent-core-v2/provider-catalog/providerCatalogService';
+import { IProviderCatalogService } from '@moonshot-ai/agent-core-v2/features/providerCatalog/catalog/providerCatalogService';
+import { z } from 'zod';
+
+const suggestFilesInputSchema = z.object({
+  query: z.string(),
+  limit: z.number().int().min(1).max(200).optional(),
+  followGitignore: z.boolean().optional(),
+  additionalDirs: z.array(z.string()).max(32).optional(),
+});
 
 export interface SDKRpcClientV2Options {
   readonly homeDir?: string;
@@ -420,6 +439,7 @@ export interface SDKRpcClientV2Options {
   readonly uiMode?: string;
   /** UI surfaces this host renders; forwarded as `BootstrapInput.args.uiCapabilities`. */
   readonly uiCapabilities?: readonly HostUiCapability[];
+  readonly clientKind?: ClientKind;
 }
 
 /**
@@ -525,11 +545,15 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     });
     ensureKimiHome(this.homeDir);
     this.telemetry = options.telemetry ?? noopTelemetryClient;
+    let notifyIdentityChanged: (change: KimiAuthIdentityChange) => void = () => {};
     this.auth = new KimiAuthFacade({
       homeDir: this.homeDir,
       configPath: this.configPath,
+      configStore: engineAuthConfigStore(this.configPath, () => this.app.accessor.get(IConfigService)),
       identity: this.identity,
       onRefresh: options.onOAuthRefresh,
+      onIdentityChanged: (change) => notifyIdentityChanged(change),
+      telemetry: this.telemetry,
     });
 
     const identity = assertKimiHostIdentity(this.identity);
@@ -544,11 +568,24 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
           agentFiles: options.agentFiles,
           nonInteractive: options.nonInteractive,
           uiCapabilities: options.uiCapabilities,
+          clientKind: options.clientKind,
         },
       },
       [...logSeed(resolveLoggingConfig({ homeDir: this.homeDir, env: process.env }))],
     );
     this.app = app;
+    notifyIdentityChanged = (change) => {
+      const oauth = app.accessor.get(IOAuthService);
+      const notify = () => oauth.notifyIdentityChanged({
+        provider: change.providerName,
+        kind: change.kind,
+      });
+      if (change.kind === 'logged_out') {
+        notify();
+        return;
+      }
+      void app.accessor.get(IConfigService).reload().catch(() => undefined).then(notify);
+    };
     this.remoteEnvironmentProvider = app.accessor
       .get(IEnvironmentService)
       .addProvider(
@@ -562,7 +599,10 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         return undefined;
       });
     this.klient = createKlient({ scope: app });
-    this.configReady = app.accessor.get(IConfigService).ready;
+    this.configReady = Promise.all([
+      app.accessor.get(IConfigService).ready,
+      app.accessor.get(IFlagService).ready,
+    ]).then(() => {});
     this.installEngineTelemetry(options.telemetry);
     this.modelReady = Promise.all([
       this.configReady,
@@ -668,6 +708,10 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     return this.engineAccessor.get(IFlagService).exposedIds().toSorted().join(',');
   }
 
+  experimentalBetaEnabled(): boolean {
+    return this.engineAccessor.get(IFlagService).betaState().enabled;
+  }
+
   /**
    * Escape hatch to the in-process engine's app-scope service accessor, for
    * SDK methods whose capability exists in agent-core-v2 but is not (yet)
@@ -687,6 +731,10 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
 
   override async getExperimentalFeatures(): Promise<readonly ExperimentalFeatureState[]> {
     return this.klient.global.flags.list();
+  }
+
+  override async getExperimentalBetaState(): Promise<BetaMasterSwitchState> {
+    return this.klient.global.flags.betaState();
   }
 
   /**
@@ -789,12 +837,20 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
    * workspace instance's local fs or a live session's own working directory.
    */
   override async suggestFiles(workDir: string, input: SuggestFilesInput): Promise<SuggestFilesResult | undefined> {
-    const parsed = fsSuggestRequestSchema.safeParse({
-      query: input.query,
-      limit: input.limit ?? 50,
-      follow_gitignore: input.followGitignore ?? true,
-      show_hidden: false,
-    });
+    let final: SuggestFilesResult | undefined;
+    for await (const event of this.suggestFilesStream(workDir, input)) {
+      if (event.phase === 'final') {
+        final = { items: event.items, truncated: event.truncated };
+      }
+    }
+    return final;
+  }
+
+  override async *suggestFilesStream(
+    workDir: string,
+    input: SuggestFilesStreamInput,
+  ): AsyncGenerator<SuggestFilesStreamEvent> {
+    const parsed = suggestFilesInputSchema.safeParse(input);
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       const where = issue !== undefined && issue.path.length > 0 ? `${String(issue.path[0])}: ` : '';
@@ -803,9 +859,20 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         `suggestFiles ${where}${issue?.message ?? 'invalid input'}`,
       );
     }
-    const suggest = async (fs: { suggest(input: typeof parsed.data): Promise<{ items: readonly { path: string; name: string; kind: 'file' | 'directory' | 'symlink'; match_positions: readonly number[] }[]; truncated: boolean }> }) => {
-      const result = await fs.suggest(parsed.data);
-      return {
+    const request: FsSuggestRequest = {
+      query: parsed.data.query,
+      limit: parsed.data.limit ?? 50,
+      follow_gitignore: parsed.data.followGitignore ?? true,
+      show_hidden: false,
+    };
+    const signal = input.signal;
+    const streamFs = async function* (
+      fs: {
+        suggest(req: FsSuggestRequest, signal?: AbortSignal): Promise<FsSuggestResponse>;
+        suggestStream?(req: FsSuggestRequest, signal?: AbortSignal): AsyncIterable<FsSuggestStreamEvent>;
+      },
+    ): AsyncGenerator<SuggestFilesStreamEvent> {
+      const toResult = (result: FsSuggestResponse): SuggestFilesResult => ({
         items: result.items.map((item) => ({
           path: item.path,
           name: item.name,
@@ -813,12 +880,53 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
           matchPositions: item.match_positions,
         })),
         truncated: result.truncated,
-      };
+      });
+      if (fs.suggestStream === undefined) {
+        const result = await fs.suggest(request, signal);
+        if (!signal?.aborted) yield { phase: 'final', ...toResult(result) };
+        return;
+      }
+      for await (const event of fs.suggestStream(request, signal)) {
+        if (signal?.aborted) return;
+        yield { phase: event.phase, ...toResult(event.response) };
+      }
     };
+
     if (input.sessionId !== undefined) {
-      return suggest(this.requireLiveSession(input.sessionId).accessor.get(ISessionWorkdir).fs);
+      yield* streamFs(this.requireLiveSession(input.sessionId).accessor.get(ISessionWorkdir).fs);
+      return;
     }
-    return this.withWorkdir('suggestFiles', workDir, ({ workdir }) => suggest(workdir.fs));
+
+    const dir = normalizeRequiredWorkDir('suggestFilesStream', workDir);
+    await assertUsableWorkDir(this.engineAccessor.get(IHostFileSystem), dir);
+    const lease = await this.engineAccessor.get(IProjectInstanceManager).acquire({ cwd: dir });
+    try {
+      const { instance } = lease;
+      const pinned = workDirToPin(dir, instance.root);
+      const workdir = await instance.program.acquireWorkdir('local', pinned ?? instance.root, pinned === undefined);
+      try {
+        const extraDirs = parsed.data.additionalDirs ?? [];
+        if (extraDirs.length === 0) {
+          yield* streamFs(workdir.fs);
+          return;
+        }
+        await workdir.dirs.ready;
+        const resolvedExtraDirs = await workdir.localConfig.resolveAdditionalDirs(dir, extraDirs);
+        const scopedFs = new ProjectFsService(
+          { workspaceId: instance.id, cwd: dir },
+          { primary: dir, additionalDirs: [...new Set([...workdir.dirs.additionalDirs, ...resolvedExtraDirs])] },
+          workdir.hostFs,
+          this.engineAccessor.get(IEnvironmentService),
+          this.engineAccessor.get(ITelemetryService),
+          instance.program.git,
+        );
+        yield* streamFs(scopedFs);
+      } finally {
+        workdir.dispose();
+      }
+    } finally {
+      lease.dispose();
+    }
   }
 
   /**
@@ -875,7 +983,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
 
   override async removeWorktree(input: RemoveWorktreeInput): Promise<void> {
     await this.configReady;
-    return withKimiErrors(this.engineAccessor.get(IWorktreeService).remove(input));
+    await withKimiErrors(this.engineAccessor.get(IWorktreeService).remove(input));
   }
 
   /**
@@ -1051,6 +1159,17 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     };
   }
 
+  override onConfigDiagnosticsChanged(
+    listener: (diagnostics: ConfigDiagnostics) => void,
+  ): Unsubscribe {
+    const subscription = this.klient.events.on('config.diagnosticsChanged', (diagnostics) => {
+      listener(diagnosticsToConfigDiagnostics(diagnostics));
+    });
+    return () => {
+      subscription.dispose();
+    };
+  }
+
   /**
    * A v1 patch is one deep-merge over the whole document; v2 deep-merges
    * per domain with the same plain-object-recursive / array-replace
@@ -1205,9 +1324,8 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
    * v2 stays live.
    */
   override async listPluginCommands(
-    input: SessionIdRpcInput,
+    _input: SessionIdRpcInput,
   ): Promise<readonly PluginCommandDef[]> {
-    void input;
     return this.listPluginCommandsGlobal();
   }
 
@@ -1584,37 +1702,40 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         }
       }),
     );
+    const viewKind = visibilityClientKind(this.engineAccessor.get(IBootstrapService).clientKind);
+    const visibility = input.sessionId === undefined ? viewKind : undefined;
     const toSummaries = (items: readonly V2SessionSummary[]): SessionSummary[] =>
       items.flatMap((item) => this.mapIndexSummary(item, workspacesById) ?? []);
-    if (workDir !== undefined && input.sessionId === undefined) {
-      const projectSessions = this.engineAccessor.get(IProjectSessions);
-      const query = {
-        includeArchived: input.includeArchived,
-        limit: input.limit,
-        before: input.before,
-      };
-      const page =
-        input.scope === 'project'
-          ? await projectSessions.listForProject(workDir, query)
-          : await projectSessions.listForWorkdir(workDir, query);
-      return { items: toSummaries(page.items), nextCursor: page.nextCursor };
-    }
+    const fetchPage = (
+      limit: number | undefined,
+      before: string | undefined,
+    ): Promise<Page<V2SessionSummary>> => {
+      const query = { includeArchived: input.includeArchived, limit, before, visibility };
+      if (workDir !== undefined && input.sessionId === undefined) {
+        const projectSessions = this.engineAccessor.get(IProjectSessions);
+        return input.scope === 'project'
+          ? projectSessions.listForProject(workDir, query)
+          : projectSessions.listForWorkdir(workDir, query);
+      }
+      return this.klient.global.sessions.list({
+        sessionId: input.sessionId,
+        ...query,
+      });
+    };
     const collected: SessionSummary[] = [];
     let before = input.before;
     for (;;) {
       const remaining = input.limit === undefined ? undefined : input.limit - collected.length;
       if (remaining !== undefined && remaining <= 0) break;
-      const page = await this.klient.global.sessions.list({
-        sessionId: input.sessionId,
-        includeArchived: input.includeArchived,
-        limit: remaining,
-        before,
-      });
+      const page = await fetchPage(remaining, before);
       if (page.items.length === 0) return { items: collected, nextCursor: undefined };
       collected.push(...toSummaries(page.items));
-      if (page.nextCursor === undefined) return { items: collected, nextCursor: undefined };
       before = page.nextCursor;
+      if (before === undefined) return { items: collected, nextCursor: undefined };
       if (input.limit === undefined) return { items: collected, nextCursor: before };
+      if (collected.length >= input.limit) {
+        return { items: collected, nextCursor: collected.at(-1)!.id };
+      }
     }
     return { items: collected, nextCursor: before };
   }
@@ -1630,7 +1751,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     item: V2SessionSummary,
     workspacesById: ReadonlyMap<string, { readonly root: string }>,
   ): SessionSummary | undefined {
-    const projectRoot = workspacesById.get(item.workspaceId)?.root;
+    const projectRoot = workspacesById.get(item.projectId)?.root;
     const workDir = item.cwd ?? projectRoot;
     if (workDir === undefined) return undefined;
     const liveHandle = getLiveSessionById(this.engineAccessor, item.id);
@@ -1647,7 +1768,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       projectWorkDir: projectRoot === undefined ? undefined : normalizeWorkDir(projectRoot),
       sessionDir: sessionDirOf(
         bootstrapService.homeDir,
-        projectPersistenceScope(bootstrapService.scope('sessions'), item.workspaceId),
+        projectPersistenceScope(bootstrapService.scope('sessions'), item.projectId),
         item.id,
       ),
     });
@@ -1895,7 +2016,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         if (summary === undefined) return undefined;
         const sessionDir = sessionDirOf(
           bootstrap.homeDir,
-          projectPersistenceScope(bootstrap.scope('sessions'), summary.workspaceId),
+          projectPersistenceScope(bootstrap.scope('sessions'), summary.projectId),
           sessionId,
         );
         return foldAgentWireReplay(
@@ -1932,10 +2053,11 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
               { details: { sessionId } },
             );
           }
-          if (agentHandle.accessor.get(IAgentFullCompactionService).compacting !== null) {
+          const compaction = agentHandle.accessor.get(IAgentFullCompactionService);
+          if (compaction.compacting !== null || compaction.pendingManual !== null) {
             throw new KimiError(
               ErrorCodes.TURN_AGENT_BUSY,
-              `Session "${sessionId}" cannot be reloaded while compaction is running`,
+              `Session "${sessionId}" cannot be reloaded while compaction is scheduled or running`,
               { details: { sessionId } },
             );
           }
@@ -1968,6 +2090,22 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       await main
         ?.accessor.get(IAgentChangeNotifierService)
         .notifyAllChanges({ previousSubagentNames: reloadGuard?.previousSubagentNames });
+      this.wireSession(handle);
+      return this.resumedSessionSummary(handle);
+    });
+  }
+
+  override async moveSession(input: MoveSessionRpcInput): Promise<ResumedSessionSummary> {
+    const sessionId = input.sessionId;
+    const workDir = normalizeRequiredWorkDir('moveSession', input.workDir);
+    return this.runSessionAccess(sessionId, async () => {
+      await this.configReady;
+      const handle = await withKimiErrors(
+        this.engineAccessor.get(ISessionManager).move({
+          sessionId,
+          workDir,
+        }),
+      );
       this.wireSession(handle);
       return this.resumedSessionSummary(handle);
     });
@@ -2341,36 +2479,41 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
    * run: v1's cancel cascades from the agent's turn to every foreground
    * subagent run of the session, and /init is the one session-level run v2
    * keeps off the agent turn lane — its abort controller lives in
-   * `ISessionInitService` (a silent no-op when no init is running).
+   * `ISessionInitService` (a silent no-op when no init is running). With a
+   * `promptId` only that prompt is cancelled: its turn when it is running,
+   * otherwise the prompt itself before its turn starts; /init is left alone.
    */
-  override async cancel(input: SessionIdRpcInput): Promise<void> {
+  override async cancel(input: CancelRpcInput): Promise<void> {
     const session = this.requireLiveSession(input.sessionId);
+    if (input.promptId !== undefined) {
+      const agent = await this.agentFacade(input.sessionId);
+      return agent.cancel({ promptId: input.promptId });
+    }
     session.accessor.get(ISessionInitService).cancelInit();
     const agent = await this.agentFacade(input.sessionId);
     return agent.cancel();
   }
 
   /**
-   * Through the agent scope (`IAgentFullCompactionService.begin`) — no klient
-   * facade exists. Same semantics as v1's `beginCompaction`: a manual
-   * compaction launches the summarizer immediately in the background, is a
-   * silent no-op while one is already running, and rejects with
-   * `compaction.unable` on an empty history or an active turn.
+   * Through the agent scope (`IAgentFullCompactionService.submitManual`):
+   * starts immediately when idle, or schedules a turn-boundary compaction
+   * after the active turn while holding queued prompts until it finishes.
    */
-  override async compact(input: SessionIdRpcInput & CompactOptions): Promise<void> {
-    await this.withStaleReload(input.sessionId, async () => {
+  override async compact(input: SessionIdRpcInput & CompactOptions): Promise<CompactResult> {
+    return this.withStaleReload(input.sessionId, async () => {
       const agent = await this.agentScope(input.sessionId);
-      agent.accessor.get(IAgentFullCompactionService).begin({
-        source: 'manual',
+      const ack = agent.accessor.get(IAgentFullCompactionService).submitManual({
+        ...(input.promptId === undefined ? {} : { promptId: input.promptId }),
         instruction: input.instruction,
       });
+      return { promptId: ack.promptId, acceptedAs: ack.acceptedAs };
     });
   }
 
   /**
    * Through the agent scope (`IAgentFullCompactionService.cancel`) — no
-   * klient facade exists. Aborts the in-flight compaction; a no-op when idle,
-   * like v1.
+   * klient facade exists. Cancels a scheduled turn-boundary compaction or
+   * aborts the in-flight compaction; a no-op when idle, like v1.
    */
   override async cancelCompaction(input: SessionIdRpcInput): Promise<void> {
     const agent = await this.agentScope(input.sessionId);
@@ -2421,11 +2564,9 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     if (loop.history().length === 0) return;
     const accepted = loop.replaceHistory([], 'clear', () => {
       void agent.accessor.get(IEventDispatcher).dispatch(new ContextClear({ agentId: agentContextOf(agent).agentId }));
-      agent.accessor.get(ISessionTokenCountingService).rebase(agentContextOf(agent), {
-        length: 0,
-        tokens: 0,
-        measured: true,
-      });
+      void agent.accessor.get(IEventDispatcher).dispatch(
+        new AgentStatusUpdated({ agentId: agentContextOf(agent).agentId, contextTokens: 0 }),
+      );
     });
     if (!accepted) throw new KimiError(ErrorCodes.INTERNAL, 'Loop rejected cleared history');
   }
@@ -2461,9 +2602,12 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       capability.max_input_tokens ?? capability.max_context_tokens,
     );
     const loop = agent.accessor.get(IAgentLoopService);
-    await loop.start();
+    await loop.ready();
     loop.remind(historyEntryFromContext(message));
     loop.flushReminders();
+    await agent.accessor.get(IEventDispatcher).dispatch(
+      new AgentStatusUpdated({ agentId: agentContextOf(agent).agentId }),
+    );
   }
 
   /**
@@ -2613,7 +2757,8 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
    */
   override async getSessionWarnings(input: SessionIdRpcInput) {
     const agent = await this.agentScope(input.sessionId);
-    let warning = agent.accessor.get(IAgentLoopService).getAgentsMdWarning();
+    const loop = agent.accessor.get(IAgentLoopService);
+    let warning = loop.getAgentsMdWarning();
     if (warning === undefined) {
       const session = this.requireLiveSession(input.sessionId);
       const prepared = await prepareSystemPromptContext(
@@ -2627,9 +2772,16 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       );
       warning = prepared.agentsMdWarning;
     }
-    return warning === undefined
-      ? []
-      : [{ code: 'agents-md-oversized', message: warning, severity: 'warning' as const }];
+    return [
+      ...(warning === undefined
+        ? []
+        : [{ code: 'agents-md-oversized', message: warning, severity: 'warning' as const }]),
+      ...loop.getManagedFallbackWarnings().map((message) => ({
+        code: 'managed-policy-fallback',
+        message,
+        severity: 'warning' as const,
+      })),
+    ];
   }
 
   /**
@@ -3144,10 +3296,9 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
   }
 
   /**
-   * Through the session scope (the seeded `ISessionMcpHandle.connectionManager`
-   * — the workspace instance's one shared manager). This is a live snapshot:
-   * create/resume no longer waits for MCP startup, so entries may still be
-   * pending. The v2 `McpServerEntry` is field-identical with v1's
+   * Through the session scope's `SessionMcpService` view. This is a live
+   * snapshot: create/resume no longer waits for MCP startup, so entries may
+   * still be pending. The v2 `McpServerEntry` is field-identical with v1's
    * `McpServerInfo` (the cast bridges the two packages' type declarations).
    */
   override async listMcpServers(input: SessionIdRpcInput): Promise<readonly McpServerInfo[]> {
@@ -3158,8 +3309,8 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
   /**
    * Working-directory MCP view (the connection set a session started there
    * would use), so `/mcp` is inspectable on a v2 session-less startup before
-   * any session exists. Awaits `ready` so a fresh set's initial connect
-   * settles before the list is read.
+   * any session exists. Holds a project-scope activation while reading so a
+   * fresh set's winning servers connect, and releases it before returning.
    * Same `McpServerEntry`-as-`McpServerInfo` cast as listMcpServers.
    */
   override async listWorkspaceMcpServers(
@@ -3169,10 +3320,12 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
     return this.withWorkdir('listWorkspaceMcpServers', workDir, async ({ instance, workdir }) => {
       const pinned = options?.environmentId === 'local' ? options.environmentCwd : undefined;
       const mcp = await instance.program.acquireMcp(pinned ?? workdir.dirs.primary);
+      let release: (() => Promise<void>) | undefined;
       try {
-        await mcp.service.ready;
+        release = await mcp.service.acquire();
         return mcp.service.connectionManager().list() as readonly McpServerInfo[];
       } finally {
+        await release?.();
         mcp.dispose();
       }
     });
@@ -3185,13 +3338,12 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
   }
 
   /**
-   * Same direct `reconnect` as v1's session RPC — the v2 manager raises the
+   * Same direct `reconnect` as v1's session RPC — the v2 view raises the
    * same `mcp.server_not_found` / `mcp.server_disabled` errors, and the tool
    * re-registration rides on the status listeners in both engines. The
-   * "name + full config" channel rides the manager's upserting `connect`
-   * (validated exactly like v1's session RPC), which only exists on a plain
-   * manager — a session created with ephemeral MCP servers holds a merged
-   * view instead and rejects loudly.
+   * "name + full config" channel upserts into the session's runtime source
+   * (validated exactly like v1's session RPC); a session created with
+   * ephemeral `caller` MCP servers rejects loudly.
    */
   override async reconnectMcpServer(input: ReconnectMcpServerRpcInput): Promise<void> {
     const mcp = this.requireLiveSession(input.sessionId).accessor.get(ISessionMcpHandle);
@@ -3199,8 +3351,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
       await mcp.connectionManager.reconnect(input.name);
       return;
     }
-    const manager = mcp.connectionManager;
-    if (!(manager instanceof McpConnectionManager)) {
+    if (!(mcp instanceof SessionMcpService) || mcp.listSources().some((source) => source.id === 'caller')) {
       throw new KimiError(
         ErrorCodes.NOT_IMPLEMENTED,
         'reconnectMcpServer with an explicit config is not supported for v2 sessions with ephemeral MCP servers',
@@ -3213,17 +3364,15 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         `MCP server is disabled: ${input.name}`,
       );
     }
-    await manager.connect(input.name, replacement);
+    await mcp.upsertServer(input.name, replacement);
   }
 
   /**
-   * v1's `addSessionMcpServer` over the session scope's connection manager:
-   * validate, optionally persist to the user-level file, then upsert through
-   * `connect`. Two accepted gaps against v1: the v2 entry carries no
-   * `source`/`config` tags (the manager does not track origins), and the one
-   * shared manager per checkout of a project makes an unpersisted add visible
-   * to sibling sessions of the same checkout. The same merged-view limitation
-   * as {@link reconnectMcpServer} applies.
+   * v1's `addSessionMcpServer` over `SessionMcpService`: validate, optionally
+   * persist to the user-level file, then upsert into the session's runtime
+   * source. The v2 entry carries no `source`/`config` tags (the view does not
+   * track origins). The same ephemeral-`caller` limitation as
+   * {@link reconnectMcpServer} applies.
    */
   override async addSessionMcpServer(input: {
     readonly sessionId: string;
@@ -3232,8 +3381,7 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
   }): Promise<McpServerInfo> {
     const session = this.requireLiveSession(input.sessionId);
     const mcp = session.accessor.get(ISessionMcpHandle);
-    const manager = mcp.connectionManager;
-    if (!(manager instanceof McpConnectionManager)) {
+    if (!(mcp instanceof SessionMcpService) || mcp.listSources().some((source) => source.id === 'caller')) {
       throw new KimiError(
         ErrorCodes.NOT_IMPLEMENTED,
         'addSessionMcpServer is not supported for v2 sessions with ephemeral MCP servers',
@@ -3248,8 +3396,8 @@ export class SDKRpcClientV2 extends SDKRpcClientBase {
         await this.mcpManagement((management) => management.addServer(target, { cwd }));
       });
     }
-    await manager.connect(target.name, mcpConfigWithoutName(target));
-    const entry = manager.get(target.name);
+    await mcp.upsertServer(target.name, mcpConfigWithoutName(target));
+    const entry = mcp.connectionManager.get(target.name);
     if (entry === undefined) {
       throw new KimiError(
         ErrorCodes.MCP_SERVER_NOT_FOUND,
@@ -3272,11 +3420,19 @@ export function createKimiHarness(options: KimiHarnessOptions): KimiHarness {
     telemetry: rpc.telemetry,
     ensureConfigFile: () => rpc.ensureConfigFile(),
     onClose: () => rpc.close(),
-    imageLimits: undefined,
+    imageLimits: rpc.engineAccessor.get(IImageLimitsService),
     sessionStartedProperties: options.sessionStartedProperties,
-    sessionStartedDynamicProperties: () => ({
-      experimental_flags: rpc.enabledExperimentalFlags(),
-    }),
+    sessionStartedDynamicProperties: async ({ sessionId }) => {
+      const session = getLiveSessionById(rpc.engineAccessor, sessionId);
+      const worktrees = rpc.engineAccessor.get(IWorktreeService);
+      return {
+        experimental_flags: rpc.enabledExperimentalFlags(),
+        experimental_beta: rpc.experimentalBetaEnabled(),
+        ...(session === undefined
+          ? {}
+          : await sessionWorktreeProperties(session, (cwd) => worktrees.resolveCheckout(cwd))),
+      };
+    },
   });
 }
 

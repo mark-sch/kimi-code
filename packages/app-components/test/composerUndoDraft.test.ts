@@ -17,7 +17,9 @@ vi.mock('@moonshot-ai/app-client/client', async (importOriginal) => {
       activeWorkspaceId: vue.ref('ws-1'),
       activity: vue.ref('idle'),
       working: vue.ref(false),
+      activeSessionEnvironment: vue.ref('local'),
       isStartingFirstPrompt: vue.ref(false),
+      inFlight: vue.ref(false),
       queued: vue.ref([]),
       searchFiles: vi.fn(async () => []),
       uploadImage: vi.fn(),
@@ -53,6 +55,8 @@ vi.mock('@moonshot-ai/app-client/client', async (importOriginal) => {
 });
 
 import { createKimiI18n } from '@moonshot-ai/app-i18n';
+import { initClientApi, resetClientApi } from '@moonshot-ai/app-client/client';
+import { createFakeKimiWebApi } from '@moonshot-ai/app-client/testing';
 import { composerSchema, createComposerSnapshot, textToDoc, type ComposerDocumentSnapshot } from '@moonshot-ai/app-composer/model';
 import { createComposerEditor } from '@moonshot-ai/app-composer/runtime';
 import Composer from '../src/composer/Composer.vue';
@@ -103,6 +107,7 @@ beforeEach(() => {
     removeEventListener: vi.fn(),
   }));
   clientState.activeSessionId!.value = null;
+  initClientApi(createFakeKimiWebApi());
   host = document.createElement('div');
   document.body.append(host);
   mountComposer();
@@ -112,7 +117,7 @@ afterEach(() => {
   app?.unmount();
   app = undefined;
   host.remove();
-  vi.unstubAllGlobals();
+  resetClientApi();
 });
 
 describe('undo draft across session switches', () => {

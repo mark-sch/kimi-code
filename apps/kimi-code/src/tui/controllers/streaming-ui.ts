@@ -54,6 +54,7 @@ export class StreamingUIController {
   private pendingAssistantFlush = false;
   private pendingThinkingFlush = false;
   readonly pendingToolCallFlushIds = new Set<string>();
+  readonly backgroundNotificationTurnIds = new Set<string>();
 
   private _currentTurnId: string | undefined = undefined;
   private lastCompletedTurnKey: string | undefined;
@@ -105,6 +106,10 @@ export class StreamingUIController {
 
   hasActiveTurn(): boolean {
     return this._currentTurnId !== undefined;
+  }
+
+  hasHeldContinuation(): boolean {
+    return this.heldContinuation !== undefined;
   }
 
   appendThinkingDelta(delta: string): void {
@@ -524,6 +529,14 @@ export class StreamingUIController {
   }
 
   finalizeTurn(sendQueued: (item: QueuedMessage) => void): void {
+    this.finalizeRequest(sendQueued, this.host.state.appState.loopLifecycleEvents === true);
+  }
+
+  finalizeTurnlessRequest(sendQueued: (item: QueuedMessage) => void): void {
+    this.finalizeRequest(sendQueued, false);
+  }
+
+  private finalizeRequest(sendQueued: (item: QueuedMessage) => void, awaitLoopEnd: boolean): void {
     this.timeline.turnEnded();
     const { state } = this.host;
     if (state.appState.streamingPhase === 'idle') {
@@ -534,12 +547,18 @@ export class StreamingUIController {
     const completedTurnKey =
       this._currentTurnId ?? `local:${String(state.appState.streamingStartTime)}`;
     this.lastCompletedTurnKey = completedTurnKey;
-    this.finalizeLiveTextBuffers(state.appState.loopLifecycleEvents === true ? 'waiting' : 'idle');
+    this.finalizeLiveTextBuffers(awaitLoopEnd ? 'waiting' : 'idle');
     this.host.mergeCompletedTurnAssistants();
     this.resetToolCallState();
     this._currentTurnId = undefined;
 
-    if (state.appState.loopLifecycleEvents === true) {
+    if (awaitLoopEnd) {
+      this.host.setAppState({ streamingPhase: 'waiting' });
+      return;
+    }
+
+    if (state.scheduledCompaction !== undefined) {
+      this.heldContinuation = 'none';
       this.host.setAppState({ streamingPhase: 'waiting' });
       return;
     }
@@ -578,16 +597,21 @@ export class StreamingUIController {
     if (state.appState.loopLifecycleEvents !== true) return;
     if (this.endedTurnId !== undefined && turnId <= this.endedTurnId) return;
     this.endedTurnId = turnId;
-    if (state.appState.isCompacting) {
+    if (state.appState.isCompacting || state.scheduledCompaction !== undefined) {
       this.heldContinuation = continuation;
       return;
     }
     this.settleContinuation(sendQueued, continuation);
   }
 
+  settlePromptWithoutTurn(sendQueued: (item: QueuedMessage) => void): void {
+    this.finalizeTurn(sendQueued);
+    if (this.host.state.appState.loopLifecycleEvents === true) this.settleContinuation(sendQueued, 'none');
+  }
+
   resumeContinuation(sendQueued: (item: QueuedMessage) => void): void {
     const { state } = this.host;
-    if (state.appState.loopLifecycleEvents !== true) return;
+    if (state.appState.isCompacting || state.scheduledCompaction !== undefined) return;
     const held = this.heldContinuation;
     this.heldContinuation = undefined;
     if (state.queuedMessageDispatchPending) return;
@@ -595,6 +619,7 @@ export class StreamingUIController {
       this.settleContinuation(sendQueued, held);
       return;
     }
+    if (state.appState.loopLifecycleEvents !== true) return;
     const next = this.host.shiftQueuedMessage();
     if (next === undefined) return;
     this.dispatchQueuedAfterContinuation(sendQueued, next);
@@ -636,7 +661,7 @@ export class StreamingUIController {
     this.host.resetLivePane();
     setTimeout(() => {
       state.queuedMessageDispatchPending = false;
-      if (state.appState.isCompacting) {
+      if (state.appState.isCompacting || state.scheduledCompaction !== undefined) {
         state.queuedMessages.unshift(next);
         this.host.setAppState({ streamingPhase: 'waiting' });
         this.host.updateQueueDisplay();

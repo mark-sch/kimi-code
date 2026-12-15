@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { ICONS } from '@moonshot-ai/app-client/icons';
+import { ICONS } from '@moonshot-ai/app-ui/icons';
 import { iconSvg } from '../../src/shared/icons';
 import { mentionIconSvg, fileMentionIconSvg } from '../../src/features/mention/icons';
 
@@ -8,7 +8,10 @@ const pathsOf = (svg: string): string[] => [...svg.matchAll(/\bd="([^"]+)"/g)].m
 
 describe('icons pipeline smoke', () => {
   it('resolves every composer icon to a sized svg string', () => {
-    const names = ['file', 'folder', 'skill', 'session', 'copy', 'check', 'external-link', 'target', 'file-edit', 'close', 'attachment', 'image', 'video', 'fullscreen', 'quote', 'browser', 'text'] as const;
+    const names = [
+      'file', 'folder', 'skill', 'session', 'copy', 'check', 'external-link', 'target', 'file-edit', 'close', 'attachment', 'image', 'video', 'fullscreen', 'quote', 'browser', 'text',
+      'kimi', 'github', 'gitlab', 'jira', 'notion', 'figma', 'stackoverflow', 'huggingface', 'npm', 'docker', 'vercel', 'x', 'youtube', 'reddit', 'medium', 'zhihu', 'bilibili', 'weibo', 'google', 'slack', 'discord', 'link',
+    ] as const;
     for (const name of names) {
       const svg = iconSvg(name, 'sm');
       expect(svg, name).toContain('<svg');

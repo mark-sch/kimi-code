@@ -5,7 +5,11 @@ import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { type HostUiCapability, IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IFlagService } from '#/app/flag/flag';
-import { NOTIFY_USER_FLAG_ENV, NOTIFY_USER_FLAG_ID, notifyUserFlag } from '#/features/notify/flag';
+import {
+  NOTIFY_USER_FLAG_ENV,
+  NOTIFY_USER_FLAG_ID,
+  notifyUserFlag,
+} from '#/features/notify/flag';
 import {
   NOTIFY_USER_UI_CAPABILITY,
   notifyUserAvailable,
@@ -25,7 +29,7 @@ import {
 } from '#/features/notify/tools/notify-user/notifyUserTool';
 import { NOTIFY_USER_NUDGE_VARIANT } from '#/features/notify/notifyUserNudge';
 import { recordingTelemetry, type TelemetryRecord } from '../../../app/telemetry/stubs';
-import { executeTool } from '../../../tools/fixtures/execute-tool';
+import { executeTool, prepareNativeTool, toolResultText } from '../../../tools/fixtures/execute-tool';
 
 import { createTestAgent, type TestAgentContext } from '../../../harness';
 
@@ -39,7 +43,10 @@ describe('NotifyUserTool', () => {
     telemetry = [];
     ctx = createTestAgent({ telemetry: recordingTelemetry(telemetry) });
     ctx.get(IFlagService).setConfigOverrides({ notify_user: true });
-    Object.assign(ctx.get(IBootstrapService).args, { uiCapabilities: [NOTIFY_USER_UI_CAPABILITY] });
+    Object.assign(ctx.get(IBootstrapService).args, {
+      uiCapabilities: [NOTIFY_USER_UI_CAPABILITY],
+      surface: 'desktop',
+    });
     await ctx.restorePersisted();
   });
 
@@ -80,19 +87,29 @@ describe('NotifyUserTool', () => {
     ]);
   });
 
-  it('is off by default, can be turned on, and the default profile allows it', () => {
+  it('is Experimental across tui, desktop, and web using canonical notify_user flag', () => {
     expect(ctx.get(IAgentToolPolicyService).isToolActive(NOTIFY_USER_TOOL_NAME)).toBe(true);
     expect(notifyUserFlag.id).toBe(NOTIFY_USER_FLAG_ID);
     expect(notifyUserFlag.env).toBe(NOTIFY_USER_FLAG_ENV);
-    expect(notifyUserFlag.default).toBe(false);
+    expect(notifyUserFlag.stages).toEqual({
+      tui: 'experimental',
+      desktop: 'experimental',
+      web: 'experimental',
+    });
 
+    const bootstrap = ctx.get(IBootstrapService);
     const flags = ctx.get(IFlagService);
     flags.setConfigOverrides({});
-    expect(flags.enabled(NOTIFY_USER_FLAG_ID)).toBe(false);
+    expect(notifyUserAvailable(flags, bootstrap)).toBe(false);
+
+    flags.setConfigOverrides({ beta: true });
+    expect(notifyUserAvailable(flags, bootstrap)).toBe(false);
+
     flags.setConfigOverrides({ notify_user: true });
-    expect(flags.enabled(NOTIFY_USER_FLAG_ID)).toBe(true);
-    flags.setConfigOverrides({ notify_user: false });
-    expect(flags.enabled(NOTIFY_USER_FLAG_ID)).toBe(false);
+    expect(notifyUserAvailable(flags, bootstrap)).toBe(true);
+
+    Object.assign(bootstrap.args, { surface: 'tui' });
+    expect(notifyUserAvailable(flags, bootstrap)).toBe(true);
   });
 
   it('is offered only when the flag is on and the host renders the update panel', () => {
@@ -108,12 +125,13 @@ describe('NotifyUserTool', () => {
 
   it('acknowledges the update without touching any resource', async () => {
     const tool = ctx.get(INotifyUserTool);
-    const execution = tool.resolveExecution({
+    const preparation = await prepareNativeTool(tool, {
       title: 'Login module is clean',
       message: 'The bug is in session expiry.',
     });
 
-    expect(execution).toMatchObject({
+    if (preparation?.type !== 'execute') throw new Error('Expected executable preparation');
+    expect(preparation.prepared).toMatchObject({
       description: 'Notifying the user',
       approvalRule: NOTIFY_USER_TOOL_NAME,
       accesses: [],
@@ -126,7 +144,8 @@ describe('NotifyUserTool', () => {
       signal,
     });
 
-    expect(result).toEqual({ isError: false, output: NOTIFY_USER_DELIVERED_OUTPUT });
+    expect(result.outcome).toEqual({ type: 'success' });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_DELIVERED_OUTPUT);
   });
 
   it('tracks each update with the silent stretch that preceded it', async () => {
@@ -182,7 +201,8 @@ describe('NotifyUserTool', () => {
       signal,
     });
 
-    expect(result).toEqual({ isError: false, output: NOTIFY_USER_DELIVERED_OUTPUT });
+    expect(result.outcome).toEqual({ type: 'success' });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_DELIVERED_OUTPUT);
     expect(telemetry.find((record) => record.event === 'notify_user_sent')?.properties).toMatchObject({
       title_chars: 0,
     });
@@ -198,7 +218,8 @@ describe('NotifyUserTool', () => {
       signal,
     });
 
-    expect(result).toEqual({ isError: true, output: NOTIFY_USER_EMPTY_MESSAGE });
+    expect(result.outcome).toMatchObject({ type: 'failed', error: { reason: NOTIFY_USER_EMPTY_MESSAGE } });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_EMPTY_MESSAGE);
   });
 
   it('rejects a whitespace-only title before execution', async () => {
@@ -211,7 +232,8 @@ describe('NotifyUserTool', () => {
       signal,
     });
 
-    expect(result).toEqual({ isError: true, output: NOTIFY_USER_EMPTY_TITLE });
+    expect(result.outcome).toMatchObject({ type: 'failed', error: { reason: NOTIFY_USER_EMPTY_TITLE } });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_EMPTY_TITLE);
     expect(telemetry.filter((record) => record.event === 'notify_user_sent')).toHaveLength(0);
   });
 
@@ -225,51 +247,53 @@ describe('NotifyUserTool', () => {
       signal,
     });
 
-    expect(result).toEqual({ isError: true, output: NOTIFY_USER_MULTILINE_TITLE });
+    expect(result.outcome).toMatchObject({ type: 'failed', error: { reason: NOTIFY_USER_MULTILINE_TITLE } });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_MULTILINE_TITLE);
     expect(telemetry.filter((record) => record.event === 'notify_user_sent')).toHaveLength(0);
   });
 
   it('rejects a non-string title before execution', async () => {
     const tool = ctx.get(INotifyUserTool);
 
-    const result = await executeTool(tool, {
-      turnId: 1,
-      toolCallId: 'call_1',
-      args: { title: 42 as unknown as string, message: 'The parser is fine.' },
-      signal,
+    const preparation = await prepareNativeTool(tool, {
+      title: 42 as unknown as string,
+      message: 'The parser is fine.',
     });
 
-    expect(result).toEqual({ isError: true, output: NOTIFY_USER_INVALID_TITLE });
+    if (preparation?.type !== 'synthetic') throw new Error('Expected synthetic preparation');
+    expect(preparation.result.outcome).toBe('failed');
+    expect(toolResultText(preparation.result)).toBe(NOTIFY_USER_INVALID_TITLE);
     expect(telemetry.filter((record) => record.event === 'notify_user_sent')).toHaveLength(0);
   });
 
   it('acknowledges without displaying after the feature is disabled', async () => {
     const tool = ctx.get(INotifyUserTool);
-    const execution = tool.resolveExecution({ title: 'Starting', message: 'Starting the checks.' });
+    const preparation = await prepareNativeTool(tool, {
+      title: 'Starting',
+      message: 'Starting the checks.',
+    });
+    if (preparation?.type !== 'execute') throw new Error('Expected executable preparation');
     ctx.get(IFlagService).setConfigOverrides({ notify_user: false });
-    const disabled = tool.resolveExecution({ title: 'Hidden', message: 'Should not appear.' });
-    if (!('execute' in disabled)) throw new Error('Expected executable tool');
-    expect(await disabled.execute({ signal } as never)).toEqual({
-      isError: false,
-      output: NOTIFY_USER_SUPPRESSED_OUTPUT,
+    const result = await executeTool(tool, {
+      turnId: 1,
+      toolCallId: 'call_disabled',
+      args: { title: 'Hidden', message: 'Should not appear.' },
+      signal,
     });
-    if (!('execute' in execution)) throw new Error('Expected executable tool');
-    expect(await execution.execute({ signal } as never)).toEqual({
-      isError: false,
-      output: NOTIFY_USER_SUPPRESSED_OUTPUT,
-    });
+    expect(result.outcome).toEqual({ type: 'success' });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_SUPPRESSED_OUTPUT);
   });
 
   it('acknowledges without displaying in a host without the panel', async () => {
     Object.assign(ctx.get(IBootstrapService).args, { uiCapabilities: [] });
-    const execution = ctx
-      .get(INotifyUserTool)
-      .resolveExecution({ title: 'Hidden', message: 'Should not appear.' });
-    if (!('execute' in execution)) throw new Error('Expected executable tool');
-    expect(await execution.execute({ signal } as never)).toEqual({
-      isError: false,
-      output: NOTIFY_USER_SUPPRESSED_OUTPUT,
+    const result = await executeTool(ctx.get(INotifyUserTool), {
+      turnId: 1,
+      toolCallId: 'call_no_panel',
+      args: { title: 'Hidden', message: 'Should not appear.' },
+      signal,
     });
+    expect(result.outcome).toEqual({ type: 'success' });
+    expect(toolResultText(result)).toBe(NOTIFY_USER_SUPPRESSED_OUTPUT);
     expect(telemetry.find((record) => record.event === 'notify_user_sent')?.properties).toMatchObject({
       displayed: false,
     });

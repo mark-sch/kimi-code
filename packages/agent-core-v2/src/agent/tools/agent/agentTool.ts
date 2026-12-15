@@ -10,9 +10,26 @@ import { sliceOnCodePointBoundary } from '#/_base/text/code-points';
 import { Error2, ErrorCodes, isError2 } from '#/errors';
 import { REPEAT_BREAKER_STOP_REASON } from '#/agent/toolDedupe/toolDedupe';
 import type { AgentTaskInfo } from '#/agent/task/types';
+import { textToolContent } from '@moonshot-ai/core/tool/tool-executor';
+import type {
+  ToolExecuteContext,
+  ToolPrepareContext,
+  ToolPreparation,
+  ToolReturn,
+  ToolStoppingContext,
+  ToolView,
+} from '@moonshot-ai/core/tool/types';
 import { toInputJsonSchema } from '#/tool/input-schema';
 import { matchesGlobRuleSubject } from '#/tool/rule-match';
-import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import type { AgentToolContext, AgentToolFields } from '#/agent/toolExecutor/toolExecutor';
+import {
+  stopPreparedTool,
+  failedToolReturn,
+  syntheticToolFailure,
+  textToolReturn,
+  timedToolReturn,
+  type AgentToolPrepared,
+} from '#/agent/toolExecutor/toolPrepared';
 import { resolveAgentTaskConfig } from '#/agent/task/configSection';
 import type { ModelCapability } from '@moonshot-ai/core/llm/request';
 import {
@@ -20,23 +37,19 @@ import {
   resolveActiveToolNames,
 } from '#/agent/toolPolicy/evaluate';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
-import { SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
+import { SELECT_TOOLS_TOOL_NAME } from '#/features/toolSelect/toolSelect';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentEnvironmentService } from '#/agent/environmentBinding/agentEnvironment';
 import { IAgentLoopService } from '#/agent/loop/loop';
+import { IAgentReadMediaModeService } from '#/agent/media/readMediaMode';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import {
   ToolAccesses,
   isMcpToolName,
-  type ExecutableToolContext,
-  type ExecutableToolErrorResult,
-  type ExecutableToolResult,
-  type ToolExecution,
 } from '#/tool/toolContract';
 import {
   AgentToolContribution,
-  registerAgentToolService,
-} from '#/agent/toolRegistry/toolContribution';
+  } from '#/agent/toolRegistry/toolContribution';
 import { isToolAvailable } from '#/agent/toolActivation/toolAvailability';
 import { IAgentToolRegistryService, type ToolReference } from '#/agent/toolRegistry/toolRegistry';
 import { type AgentProfile } from '#/app/agentProfileCatalog/agentProfileCatalog';
@@ -104,10 +117,19 @@ export type SubagentHandle = {
   readonly partialOutput?: () => string;
 };
 
+interface SubagentStopContext {
+  readonly reason: unknown;
+  readonly abandon: (result?: ToolReturn) => void;
+}
+
+export interface SubagentPrepared extends AgentToolPrepared {
+  stop?: (context: SubagentStopContext) => void;
+}
+
 import AGENT_BACKGROUND_DISABLED_DESCRIPTION from './agent-background-disabled.md?raw';
 import AGENT_BACKGROUND_DESCRIPTION from './agent-background-enabled.md?raw';
 import AGENT_DESCRIPTION_BASE from './agent.md?raw';
-import { IProviderCatalogService } from '#/provider-catalog/providerCatalogService';
+import { IProviderCatalogService } from '#/features/providerCatalog/catalog/providerCatalogService';
 
 const SUBAGENT_TOOL_PARAMETERS = toInputJsonSchema(SubagentToolInputSchema);
 const READ_MEDIA_FILE_TOOL_NAME = 'ReadMediaFile';
@@ -137,7 +159,6 @@ export class SubagentTool implements ISubagentTool {
     @IAgentScopeContext scopeContext: IAgentScopeContext,
     @IInstantiationService private readonly instantiationService: IInstantiationService,
     @IAgentEnvironmentService private readonly environment: IAgentEnvironmentService,
-    @IAgentToolExecutorService private readonly toolExecutor: IAgentToolExecutorService,
     @IAgentLoopService private readonly loop: IAgentLoopService,
     @IProviderCatalogService private readonly modelCatalog: IProviderCatalogService,
     @IAgentToolPolicyService private readonly toolPolicy: IAgentToolPolicyService,
@@ -148,6 +169,7 @@ export class SubagentTool implements ISubagentTool {
     @IConfigService private readonly config: IConfigService,
     @IFlagService private readonly flags: IFlagService,
     @AgentToolContribution private readonly contributions: CollectionView<AgentToolContribution>,
+    @IAgentReadMediaModeService private readonly readMediaMode: IAgentReadMediaModeService,
   ) {
     this.callerAgentId = scopeContext.agentId;
     this.canRunInBackground = () =>
@@ -223,7 +245,10 @@ export class SubagentTool implements ISubagentTool {
       }
     });
     if (refs.get(READ_MEDIA_FILE_TOOL_NAME)?.source !== 'user') {
-      if (this.anySubagentModelSupports((capabilities) => capabilities?.image_in === true || capabilities?.video_in === true)) {
+      if (
+        !this.readMediaMode.merged() &&
+        this.anySubagentModelSupports((capabilities) => capabilities?.image_in === true || capabilities?.video_in === true)
+      ) {
         refs.set(READ_MEDIA_FILE_TOOL_NAME, { name: READ_MEDIA_FILE_TOOL_NAME, source: 'builtin' });
       } else {
         refs.delete(READ_MEDIA_FILE_TOOL_NAME);
@@ -257,7 +282,7 @@ export class SubagentTool implements ISubagentTool {
   private parseSubagentInput(
     args: SubagentToolInput,
   ):
-    | ExecutableToolErrorResult
+    | string
     | {
         readonly requestedProfileName: string | undefined;
         readonly resumeAgentId: string | undefined;
@@ -265,43 +290,44 @@ export class SubagentTool implements ISubagentTool {
     const requestedProfileName = args.subagent_type?.length ? args.subagent_type : undefined;
     const resumeAgentId = args.resume?.trim() || undefined;
     if (resumeAgentId !== undefined && requestedProfileName !== undefined) {
-      return { output: RESUME_WITH_TYPE_UNAVAILABLE, isError: true };
+      return RESUME_WITH_TYPE_UNAVAILABLE;
     }
     if (resumeAgentId !== undefined && args.model !== undefined) {
-      return { output: RESUME_WITH_MODEL_UNAVAILABLE, isError: true };
+      return RESUME_WITH_MODEL_UNAVAILABLE;
     }
     return { requestedProfileName, resumeAgentId };
   }
 
-  async resolveExecution(args: SubagentToolInput): Promise<ToolExecution> {
+  async prepare({ args }: ToolPrepareContext<SubagentToolInput>): Promise<ToolPreparation<SubagentPrepared>> {
     const parsed = this.parseSubagentInput(args);
-    if ('isError' in parsed) return parsed;
+    if (typeof parsed === 'string') {
+      return syntheticToolFailure(parsed, { approvalRule: this.name });
+    }
     const { requestedProfileName, resumeAgentId } = parsed;
 
     const profileNameForDisplay = resumeAgentId !== undefined
       ? (await this.resumeProfileName(resumeAgentId)) ?? RESUMED_LABEL
       : requestedProfileName ?? DEFAULT_PROFILE_NAME;
     const prefix = args.run_in_background === true ? 'Launching background' : 'Launching';
-    let stop: ((context: {
-      readonly reason: unknown;
-      readonly abandon: (result?: ExecutableToolResult) => void;
-    }) => void) | undefined;
     return {
-      description: `${prefix} ${profileNameForDisplay} agent: ${args.description}`,
-      accesses: ToolAccesses.none(),
-      display: {
-        kind: 'agent_call',
-        agent_name: profileNameForDisplay,
-        prompt: args.prompt,
-        background: args.run_in_background,
+      type: 'execute',
+      prepared: {
+        description: `${prefix} ${profileNameForDisplay} agent: ${args.description}`,
+        accesses: ToolAccesses.none(),
+        display: {
+          kind: 'agent_call',
+          agent_name: profileNameForDisplay,
+          prompt: args.prompt,
+          background: args.run_in_background,
+        },
+        approvalRule: this.name,
+        matchesRule: (ruleArgs) => matchesGlobRuleSubject(ruleArgs, profileNameForDisplay),
       },
-      approvalRule: this.name,
-      matchesRule: (ruleArgs) => matchesGlobRuleSubject(ruleArgs, profileNameForDisplay),
-      stopping: (context) => stop?.(context),
-      execute: (ctx) => this.execution(args, ctx, (next) => {
-        stop = next;
-      }),
     };
+  }
+
+  stopping(context: ToolStoppingContext<AgentToolFields, SubagentPrepared>): void {
+    stopPreparedTool(context);
   }
 
   private async resumeProfileName(agentId: string): Promise<string | undefined> {
@@ -448,25 +474,21 @@ export class SubagentTool implements ISubagentTool {
     return rebuilt;
   }
 
-  private async execution(
-    args: SubagentToolInput,
-    ctx: ExecutableToolContext,
-    setStop: (stop: (context: {
-      readonly reason: unknown;
-      readonly abandon: (result?: ExecutableToolResult) => void;
-    }) => void) => void,
-  ): Promise<ExecutableToolResult> {
-    const { toolCallId, signal, detach, onDetach, write, set, taskId = toolCallId } = ctx;
+  async execute(
+    ctx: ToolExecuteContext<SubagentToolInput, AgentToolContext, AgentToolFields, SubagentPrepared>,
+  ): Promise<ToolReturn> {
+    const { args, call, signal, taskId, prepared } = ctx;
+    const toolCallId = call.id;
     try {
       signal.throwIfAborted();
       const runInBackground = args.run_in_background === true;
       const parsed = this.parseSubagentInput(args);
-      if ('isError' in parsed) return parsed;
+      if (typeof parsed === 'string') return timedToolReturn(ctx, failedToolReturn(parsed));
       const { requestedProfileName, resumeAgentId } = parsed;
 
       const allowBackground = this.canRunInBackground();
       if (runInBackground && !allowBackground) {
-        return { output: BACKGROUND_AGENT_UNAVAILABLE, isError: true };
+        return timedToolReturn(ctx, failedToolReturn(BACKGROUND_AGENT_UNAVAILABLE));
       }
       const timeoutMs = resolveSubagentTimeoutMs(this.config);
       const controller = new AbortController();
@@ -496,7 +518,7 @@ export class SubagentTool implements ISubagentTool {
       const writeOutput = (text: string): void => {
         if (outputWritten) return;
         outputWritten = true;
-        if (text.length > 0) write?.(text);
+        if (text.length > 0) ctx.write(text);
       };
       const writePartialOutput = (): void => {
         const text = handle.partialOutput?.().trim() ?? '';
@@ -506,7 +528,7 @@ export class SubagentTool implements ISubagentTool {
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       let forceHandle: ReturnType<typeof setTimeout> | undefined;
       const setFields = (status: 'running' | 'completed' | 'failed' | 'timed_out' | 'killed', stopReason?: string): void => {
-        set?.({
+        ctx.set({
           task: {
             kind: 'agent',
             description: args.description,
@@ -540,18 +562,16 @@ export class SubagentTool implements ISubagentTool {
           ?.dispatch(new SubagentStarted({ subagentId: handle.agentId }));
       }
 
-      onDetach?.(() => {
+      ctx.onDetach(() => {
         signal.removeEventListener('abort', abortBeforeRegister);
         return {
-          content: [{
-            type: 'text',
-            text: formatBackgroundAgentResult(taskId, handle, args.description, allowBackground, true),
-          }],
+          content: textToolContent(formatBackgroundAgentResult(taskId, handle, args.description, allowBackground, true)),
         };
       });
       setFields('running');
       if (runInBackground) {
-        detach?.(formatBackgroundAgentResult(taskId, handle, args.description, allowBackground, false));
+        const startedText = formatBackgroundAgentResult(taskId, handle, args.description, allowBackground, false);
+        ctx.detach(startedText, { content: textToolContent(startedText) });
       }
       let rejectDeadline: (error: Error) => void = () => {};
       const deadline =
@@ -573,7 +593,7 @@ export class SubagentTool implements ISubagentTool {
         }, timeoutMs);
         timeoutHandle.unref?.();
       }
-      setStop(({ reason, abandon }) => {
+      prepared.stop = ({ reason, abandon }) => {
         controller.abort(reason);
         const graceMs = resolveAgentTaskConfig(this.config)?.killGracePeriodMs ?? 5_000;
         forceHandle = setTimeout(() => {
@@ -582,7 +602,7 @@ export class SubagentTool implements ISubagentTool {
           abandon();
         }, graceMs);
         forceHandle.unref?.();
-      });
+      };
       let status: 'completed' | 'failed' | 'timed_out' | 'killed';
       let stopReason: string | undefined;
       const requestAbort = (): void => {
@@ -595,7 +615,7 @@ export class SubagentTool implements ISubagentTool {
           deadline === undefined
             ? await handle.completion
             : await Promise.race([handle.completion, deadline]);
-        write?.(outcome.result);
+        ctx.write(outcome.result);
         stopCode = outcome.stopReason;
         status = 'completed';
         stopReason = completedSettleReason(outcome.stopReason);
@@ -603,12 +623,7 @@ export class SubagentTool implements ISubagentTool {
         if (signal.aborted && (isAbortError(error) || error === signal.reason)) {
           writePartialOutput();
           status = 'killed';
-          const reason = signal.reason;
-          stopReason = typeof reason === 'string'
-            ? reason
-            : reason instanceof Error
-              ? reason.message
-              : String(reason);
+          stopReason = errorMessage(signal.reason);
         } else {
           stopCode = stopCodeOf(error);
           writePartialOutput();
@@ -622,7 +637,7 @@ export class SubagentTool implements ISubagentTool {
       }
       if (timedOut) status = 'timed_out';
       setFields(status, stopReason);
-      return this.formatForegroundResult(taskId, handle, timeoutMs, {
+      return timedToolReturn(ctx, this.formatForegroundResult(ctx, handle, timeoutMs, {
         kind: 'agent',
         taskId,
         description: args.description,
@@ -636,37 +651,32 @@ export class SubagentTool implements ISubagentTool {
         model: handle.model,
         thinkingEffort: handle.thinkingEffort,
         stopCode,
-      });
+      }));
     } catch (error) {
-      return { output: `subagent error: ${launchErrorMessage(error, signal)}`, isError: true };
+      return timedToolReturn(ctx, failedToolReturn(`subagent error: ${launchErrorMessage(error, signal)}`));
     }
   }
 
   private formatForegroundResult(
-    taskId: string,
+    ctx: ToolView<AgentToolFields, SubagentPrepared>,
     handle: SubagentHandle,
     timeoutMs: number,
     info: AgentTaskInfo,
-  ): ExecutableToolResult {
-    const output = this.toolExecutor.handler(taskId)?.output(Number.MAX_SAFE_INTEGER).preview ?? '';
+  ): ToolReturn {
+    const output = ctx.output(Number.MAX_SAFE_INTEGER).preview;
     const stopCode = info.kind === 'agent' ? info.stopCode : undefined;
     if (info.status === 'completed') {
-      return {
-        output: formatForegroundAgentSuccess(handle, output, stopCode),
-      };
+      return textToolReturn(formatForegroundAgentSuccess(handle, output, stopCode));
     }
     const message = info.status === 'timed_out'
       ? `Agent timed out after ${formatSubagentTimeoutDescription(timeoutMs)}.`
       : formatSubagentStoppedMessage(info.stopReason);
-    return {
-      output: formatForegroundAgentFailure(
-        handle,
-        message,
-        failureStopReason(info, stopCode),
-        output,
-      ),
-      isError: true,
-    };
+    return failedToolReturn(formatForegroundAgentFailure(
+      handle,
+      message,
+      failureStopReason(info, stopCode),
+      output,
+    ));
   }
 }
 
@@ -761,11 +771,6 @@ function truncateReason(reason: string): string {
   return `${sliceOnCodePointBoundary(reason, REASON_MAX_CHARS)}… [truncated]`;
 }
 
-registerAgentToolService(ISubagentTool, SubagentTool, {
-  name: 'Agent',
-  domain: 'subagent',
-  requiredEnvironmentCapabilities: ['process'],
-});
 
 function buildProfileDescriptions(
   profiles: readonly AgentProfile[],
