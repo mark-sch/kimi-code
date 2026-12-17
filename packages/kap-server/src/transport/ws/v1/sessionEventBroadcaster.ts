@@ -90,7 +90,6 @@ export type EventEnvelope = PushEvent & { readonly event_created_at: string };
 export interface BroadcastLogger {
   warn(obj: unknown, msg: string): void;
   error?(obj: unknown, msg: string): void;
-  info?(obj: unknown, msg: string): void;
 }
 
 export type BroadcastDelivery = 'subscription' | 'immediate';
@@ -315,11 +314,6 @@ export class SessionEventBroadcaster {
       .filter((state) => state.targets.has(target))
       .map((state) => state.sessionId)
       .toSorted();
-  }
-
-  hasLiveTargets(sessionId: string): boolean {
-    const state = this.sessions.get(sessionId);
-    return state !== undefined && state.targets.size > 0;
   }
 
   removeTarget(target: BroadcastTarget): void {
@@ -666,13 +660,6 @@ export class SessionEventBroadcaster {
     } else if (cause === 'interaction' && work.pendingInteraction === 'question') {
       kind = 'question';
     } else {
-      return;
-    }
-    if (this.hasLiveTargets(sessionId)) {
-      this.opts.logger?.info?.(
-        { sessionId, kind, liveTargets: true },
-        'web push suppressed: session has live subscribers',
-      );
       return;
     }
     try {

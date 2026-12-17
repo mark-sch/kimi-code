@@ -54,7 +54,7 @@ import {
 import type { AgentActivitySnapshot } from '@moonshot-ai/agent-core-v2/agent/loop/loop';
 import { TaskStarted, TaskTerminatedNotice } from '@moonshot-ai/agent-core-v2/agent/task/taskOps';
 import type { AgentTaskInfo } from '@moonshot-ai/agent-core-v2/agent/task/types';
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ConversationTurn } from '../src/protocol/conversation';
 import {
@@ -3073,7 +3073,6 @@ describe('SessionEventBroadcaster web push', () => {
   let core: Scope;
   let bc: SessionEventBroadcaster;
   let pushEvents: { sessionId: string; kind: string }[];
-  let pushInfoLog: Mock<(obj: unknown, msg: string) => void>;
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'kimi-broadcaster-push-'));
@@ -3081,11 +3080,9 @@ describe('SessionEventBroadcaster web push', () => {
     managerEvents = new FakeManagerEvents();
     core = makeCore(sessions, new FakeEventBus(), {}, managerEvents);
     pushEvents = [];
-    pushInfoLog = vi.fn<(obj: unknown, msg: string) => void>();
     bc = new SessionEventBroadcaster({
       core,
       conversations: conversationService(),
-      logger: { warn: vi.fn(), info: pushInfoLog },
       onPushEvent: (event) => pushEvents.push(event),
     });
   });
@@ -3112,7 +3109,7 @@ describe('SessionEventBroadcaster web push', () => {
     await vi.waitFor(() => expect(pushEvents).toEqual([{ sessionId: 's1', kind: 'complete' }]));
   });
 
-  it('suppresses push while a target subscribes to the session', async () => {
+  it('pushes even while a target subscribes to the session', async () => {
     const lc = openSession('s1');
     const main = lc.addAgent('main');
     const { target } = collectingTarget();
@@ -3120,13 +3117,7 @@ describe('SessionEventBroadcaster web push', () => {
     main.bus.emit(agentEvent('turn.started', { turnId: 1 }));
     await settle();
     main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'completed' }));
-    await settle();
-    await settle();
-    expect(pushEvents).toEqual([]);
-    expect(pushInfoLog).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionId: 's1', kind: 'complete', liveTargets: true }),
-      'web push suppressed: session has live subscribers',
-    );
+    await vi.waitFor(() => expect(pushEvents).toEqual([{ sessionId: 's1', kind: 'complete' }]));
   });
 
   it('ignores cancelled turns', async () => {
