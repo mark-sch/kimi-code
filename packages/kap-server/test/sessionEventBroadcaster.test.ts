@@ -3142,4 +3142,20 @@ describe('SessionEventBroadcaster web push', () => {
     });
     await vi.waitFor(() => expect(pushEvents).toContainEqual({ sessionId: 's1', kind: 'question' }));
   });
+
+  it('pushes a question when the turn-ended event already carries the pending interaction', async () => {
+    const lc = openSession('s1');
+    const main = lc.addAgent('main');
+    main.bus.emit(agentEvent('turn.started', { turnId: 1 }));
+    await settle();
+    interactions.enqueue({
+      id: 'q7',
+      kind: 'question',
+      payload: { questions: [{ question: 'Pick', options: [{ label: 'A' }] }] },
+      tags: { sessionId: 's1' },
+    });
+    main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'blocked' }));
+    await vi.waitFor(() => expect(pushEvents).toContainEqual({ sessionId: 's1', kind: 'question' }));
+    expect(pushEvents.some((event) => event.kind === 'complete')).toBe(false);
+  });
 });

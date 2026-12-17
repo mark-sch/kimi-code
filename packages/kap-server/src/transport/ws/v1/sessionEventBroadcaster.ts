@@ -653,12 +653,12 @@ export class SessionEventBroadcaster {
     const notify = this.opts.onPushEvent;
     if (notify === undefined || this.closed) return;
     let kind: 'complete' | 'question' | 'approval';
-    if (cause === 'turn_ended' && work.lastTurnReason === 'completed') {
-      kind = 'complete';
-    } else if (cause === 'interaction' && work.pendingInteraction === 'approval') {
+    if (work.pendingInteraction === 'approval') {
       kind = 'approval';
-    } else if (cause === 'interaction' && work.pendingInteraction === 'question') {
+    } else if (work.pendingInteraction === 'question') {
       kind = 'question';
+    } else if (cause === 'turn_ended' && work.lastTurnReason === 'completed') {
+      kind = 'complete';
     } else {
       return;
     }
