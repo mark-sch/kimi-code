@@ -97,6 +97,10 @@ import { heldPromptDispatcher } from './routes/heldPromptDispatcher';
 import { SessionWorktreeService } from './services/worktrees/sessionWorktreeService';
 import { startConfigChangedPublisher } from './services/config/configChangedPublisher';
 import { UiPreferencesStore } from './services/uiPreferences/uiPreferencesStore';
+import { PushNotifier } from './services/push/pushNotifier';
+import { PushSubscriptionStore } from './services/push/subscriptionStore';
+import { loadOrCreateVapidKeys } from './services/push/vapidKeys';
+import type { VapidIdentity } from './services/push/pushCrypto';
 import { IAtomicDocumentStore } from '@moonshot-ai/agent-core-v2/persistence/interface/atomicDocumentStore';
 import { createAuthFailureLimiter } from './middleware/rateLimit';
 import {
@@ -482,11 +486,35 @@ export async function startServer(opts: ServerStartOptions): Promise<RunningServ
         );
   const conversations = new ConversationService(core);
   const sessionRating = createServerSessionRating(core, logger);
+  let pushNotifierRef: PushNotifier | undefined;
   const broadcaster = new SessionEventBroadcaster({
     core,
     logger,
     conversations,
     worktrees,
+    onPushEvent: (event) => {
+      void pushNotifierRef?.notify(event);
+    },
+  });
+
+  const pushSubscriptions = new PushSubscriptionStore({
+    docs: core.accessor.get(IAtomicDocumentStore),
+    homeDir,
+    onRecovered: (backupPath) =>
+      logger.warn({ backupPath }, 'push subscriptions file was corrupted; kept it as a backup and started over'),
+  });
+  let pushVapidPromise: Promise<VapidIdentity> | undefined;
+  const getPushVapid = (): Promise<VapidIdentity> =>
+    (pushVapidPromise ??= loadOrCreateVapidKeys(homeDir, opts.env ?? process.env));
+  const pushDisabled = ['1', 'true'].includes(
+    (opts.env ?? process.env)['KIMI_CODE_PUSH_DISABLED']?.trim().toLowerCase() ?? '',
+  );
+  pushNotifierRef = new PushNotifier({
+    store: pushSubscriptions,
+    getVapid: getPushVapid,
+    sessionTitle: async (sessionId) => (await core.accessor.get(ISessionIndex).get(sessionId))?.title,
+    logger,
+    disabled: pushDisabled,
   });
   notifyHosts = () => {
     if (hostNotifyTimer !== undefined) clearTimeout(hostNotifyTimer);
@@ -553,6 +581,7 @@ export async function startServer(opts: ServerStartOptions): Promise<RunningServ
           { name: 'fs', description: 'Filesystem operations' },
           { name: 'files', description: 'File upload & download' },
           { name: 'remote-control', description: 'Remote Control tunnel' },
+          { name: 'push', description: 'Web Push subscriptions' },
         ],
       },
       transformObject: (documentObject) => {
@@ -695,6 +724,7 @@ export async function startServer(opts: ServerStartOptions): Promise<RunningServ
       worktrees,
       sessionRating,
       uiPreferences,
+      push: { store: pushSubscriptions, getVapid: getPushVapid },
       dangerousBypassAuth: opts.disableAuth === true,
       managedHost: opts.managedBy === 'ensure-daemon',
       webTitle: opts.webTitle,

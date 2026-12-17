@@ -3065,3 +3065,83 @@ describe('sessionEventMessageSchema', () => {
     ).toBe(false);
   });
 });
+
+describe('SessionEventBroadcaster web push', () => {
+  let dir: string;
+  let sessions: Map<string, FakeLifecycle>;
+  let managerEvents: FakeManagerEvents;
+  let core: Scope;
+  let bc: SessionEventBroadcaster;
+  let pushEvents: { sessionId: string; kind: string }[];
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'kimi-broadcaster-push-'));
+    sessions = new Map();
+    managerEvents = new FakeManagerEvents();
+    core = makeCore(sessions, new FakeEventBus(), {}, managerEvents);
+    pushEvents = [];
+    bc = new SessionEventBroadcaster({
+      core,
+      conversations: conversationService(),
+      onPushEvent: (event) => pushEvents.push(event),
+    });
+  });
+
+  afterEach(async () => {
+    await bc.close();
+    for (const sessionId of sessions.keys()) interactions.purgeSession(sessionId);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function openSession(sessionId: string): FakeLifecycle {
+    const lifecycle = new FakeLifecycle(sessionId);
+    sessions.set(sessionId, lifecycle);
+    managerEvents.fireDidCreate(sessionId, sessionHandle(core, sessionId));
+    return lifecycle;
+  }
+
+  it('pushes a completed turn when no target subscribes to the session', async () => {
+    const lc = openSession('s1');
+    const main = lc.addAgent('main');
+    main.bus.emit(agentEvent('turn.started', { turnId: 1 }));
+    await settle();
+    main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'completed' }));
+    await vi.waitFor(() => expect(pushEvents).toEqual([{ sessionId: 's1', kind: 'complete' }]));
+  });
+
+  it('suppresses push while a target subscribes to the session', async () => {
+    const lc = openSession('s1');
+    const main = lc.addAgent('main');
+    const { target } = collectingTarget();
+    await bc.subscribe('s1', target, ['main']);
+    main.bus.emit(agentEvent('turn.started', { turnId: 1 }));
+    await settle();
+    main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'completed' }));
+    await settle();
+    await settle();
+    expect(pushEvents).toEqual([]);
+  });
+
+  it('ignores cancelled turns', async () => {
+    const lc = openSession('s1');
+    const main = lc.addAgent('main');
+    main.bus.emit(agentEvent('turn.started', { turnId: 1 }));
+    await settle();
+    main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'cancelled' }));
+    await settle();
+    await settle();
+    expect(pushEvents).toEqual([]);
+  });
+
+  it('pushes when a question starts waiting with no subscriber', async () => {
+    const lc = openSession('s1');
+    lc.addAgent('main');
+    interactions.enqueue({
+      id: 'q1',
+      kind: 'question',
+      payload: { questions: [{ question: 'Pick', options: [{ label: 'A' }] }] },
+      tags: { sessionId: 's1' },
+    });
+    await vi.waitFor(() => expect(pushEvents).toContainEqual({ sessionId: 's1', kind: 'question' }));
+  });
+});
