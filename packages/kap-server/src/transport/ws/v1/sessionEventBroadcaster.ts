@@ -9,6 +9,7 @@ import type {
   QuestionResponse,
   QuestionResult,
   Scope,
+  SessionActivityCause,
   SessionActivityState,
   Project,
 } from '@moonshot-ai/agent-core-v2';
@@ -176,6 +177,7 @@ export class SessionEventBroadcaster {
       readonly logger?: BroadcastLogger;
       readonly conversations: ConversationService;
       readonly worktrees?: Pick<SessionWorktreeService, 'refreshFacts'>;
+      readonly onPushEvent?: (event: { sessionId: string; kind: 'complete' | 'question' | 'approval' }) => void;
     },
   ) {
     const sessionManager = opts.core.accessor.get(ISessionManager);
@@ -617,11 +619,13 @@ export class SessionEventBroadcaster {
           queueMicrotask(() => {
             if (this.workTrackers.get(sessionId) !== tracker) return;
             this.flushDeferredWork(sessionId, tracker);
+            this.maybeNotifyPush(sessionId, work, cause);
           });
           return;
         }
         this.flushDeferredWork(sessionId, tracker);
         this.enqueueWorkChanged(sessionId, work);
+        this.maybeNotifyPush(sessionId, work, cause);
       }),
     };
     this.workTrackers.set(sessionId, tracker);
@@ -639,6 +643,30 @@ export class SessionEventBroadcaster {
     if (deferred === undefined) return;
     tracker.deferred = undefined;
     this.enqueueWorkChanged(sessionId, deferred);
+  }
+
+  private maybeNotifyPush(
+    sessionId: string,
+    work: SessionActivityState,
+    cause: SessionActivityCause,
+  ): void {
+    const notify = this.opts.onPushEvent;
+    if (notify === undefined || this.closed) return;
+    let kind: 'complete' | 'question' | 'approval';
+    if (work.pendingInteraction === 'approval') {
+      kind = 'approval';
+    } else if (work.pendingInteraction === 'question') {
+      kind = 'question';
+    } else if (cause === 'turn_ended' && work.lastTurnReason === 'completed') {
+      kind = 'complete';
+    } else {
+      return;
+    }
+    try {
+      notify({ sessionId, kind });
+    } catch (error) {
+      this.opts.logger?.warn({ sessionId, err: error }, 'web push event dispatch failed');
+    }
   }
 
   private async sessionEvent(

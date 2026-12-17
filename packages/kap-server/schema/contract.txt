@@ -45,6 +45,22 @@ DELETE /api/v1/providers/{provider_id} response 200<code=40003>: shape 7d120d0e
 DELETE /api/v1/providers/{provider_id} response 200<code=40412>: shape 76b31cc5
 DELETE /api/v1/providers/{provider_id} response 204: any
 DELETE /api/v1/providers/{provider_id}: operation
+DELETE /api/v1/push/subscriptions/{subscription_id} param path:subscription_id: string minLength=1 maxLength=128
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200: oneOf
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>.code: enum 0
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>.data.removed: boolean
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>.data: object closed
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>.details: any optional
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>.msg: string
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>.request_id: string
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=0>: object closed
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=40424>.code: enum 40424
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=40424>.data: enum null nullable
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=40424>.details: any optional
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=40424>.msg: string
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=40424>.request_id: string
+DELETE /api/v1/push/subscriptions/{subscription_id} response 200<code=40424>: object closed
+DELETE /api/v1/push/subscriptions/{subscription_id}: operation
 DELETE /api/v1/remote-control/devices/{id} param path:id: string minLength=1
 DELETE /api/v1/remote-control/devices/{id} response 200: oneOf
 DELETE /api/v1/remote-control/devices/{id} response 200<code=0>: shape 9526339b
@@ -354,6 +370,7 @@ GET /api/v1/meta response 200.data.capabilities.mcp: enum true
 GET /api/v1/meta response 200.data.capabilities.session_continue: enum true
 GET /api/v1/meta response 200.data.capabilities.session_wait: enum true
 GET /api/v1/meta response 200.data.capabilities.tasks: enum true
+GET /api/v1/meta response 200.data.capabilities.web_push: enum true optional
 GET /api/v1/meta response 200.data.capabilities.websocket: enum true
 GET /api/v1/meta response 200.data.capabilities: object closed
 GET /api/v1/meta response 200.data.dangerous_bypass_auth: boolean
@@ -732,6 +749,14 @@ GET /api/v1/providers/{provider_id} response 200<code=40001>: shape a642160a
 GET /api/v1/providers/{provider_id} response 200<code=40412>: shape 76b31cc5
 GET /api/v1/providers/{provider_id}: operation
 GET /api/v1/providers: operation
+GET /api/v1/push/vapid-public-key response 200.code: enum 0
+GET /api/v1/push/vapid-public-key response 200.data.public_key: string minLength=1
+GET /api/v1/push/vapid-public-key response 200.data: object closed
+GET /api/v1/push/vapid-public-key response 200.details: any optional
+GET /api/v1/push/vapid-public-key response 200.msg: string
+GET /api/v1/push/vapid-public-key response 200.request_id: string
+GET /api/v1/push/vapid-public-key response 200: object closed
+GET /api/v1/push/vapid-public-key: operation
 GET /api/v1/remote-control response 200.code: enum 0
 GET /api/v1/remote-control response 200.data.conflict.device_id: string
 GET /api/v1/remote-control response 200.data.conflict.local_origin: string
@@ -2774,6 +2799,23 @@ POST /api/v1/providers{action} response 200<code=40417>.request_id: string
 POST /api/v1/providers{action} response 200<code=40417>: object closed
 POST /api/v1/providers{action} response 200<code=50004>: shape 83adad86
 POST /api/v1/providers{action}: operation
+POST /api/v1/push/subscriptions request.display_name: string minLength=1 maxLength=120 optional
+POST /api/v1/push/subscriptions request.endpoint: string minLength=1 maxLength=2048 pattern="^https:\\/\\/"
+POST /api/v1/push/subscriptions request.keys.auth: string minLength=8 maxLength=64
+POST /api/v1/push/subscriptions request.keys.p256dh: string minLength=43 maxLength=128
+POST /api/v1/push/subscriptions request.keys: object
+POST /api/v1/push/subscriptions request: object
+POST /api/v1/push/subscriptions response 200: oneOf
+POST /api/v1/push/subscriptions response 200<code=0>.code: enum 0
+POST /api/v1/push/subscriptions response 200<code=0>.data.subscription_id: string minLength=1
+POST /api/v1/push/subscriptions response 200<code=0>.data: object closed
+POST /api/v1/push/subscriptions response 200<code=0>.details: any optional
+POST /api/v1/push/subscriptions response 200<code=0>.msg: string
+POST /api/v1/push/subscriptions response 200<code=0>.request_id: string
+POST /api/v1/push/subscriptions response 200<code=0>: object closed
+POST /api/v1/push/subscriptions response 200<code=40001>: shape a642160a
+POST /api/v1/push/subscriptions response 200<code=50003>: shape 77edd9d5
+POST /api/v1/push/subscriptions: operation
 POST /api/v1/remote-control request.enabled: boolean
 POST /api/v1/remote-control request: object
 POST /api/v1/remote-control response 200: oneOf

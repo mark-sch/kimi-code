@@ -28,6 +28,7 @@ import { registerModelCatalogRoutes } from './modelCatalog';
 import { registerOAuthRoutes } from './oauth';
 import { registerPluginsRoutes } from './plugins';
 import { registerPromptsRoutes } from './prompts';
+import { registerPushRoutes, type PushRouteOptions } from './push';
 import { registerRemoteControlRoutes, type RemoteControlRouteOptions } from './remoteControl';
 import { registerSessionMediaRoutes } from './sessionMedia';
 import { registerSessionRatingRoutes } from './sessionRating';
@@ -78,6 +79,7 @@ export interface RegisterApiV1RoutesOptions {
   readonly sessionRating: SessionRatingHost;
   readonly remoteControl: RemoteControlRouteOptions;
   readonly uiPreferences: UiPreferencesStore;
+  readonly push: PushRouteOptions;
   readonly dangerousBypassAuth?: boolean;
   readonly managedHost?: boolean;
   readonly webTitle?: string;
@@ -243,6 +245,7 @@ export async function registerApiV1Routes(
         opts.uiPreferences,
       );
       registerUrlMetadataRoutes(apiV1 as unknown as Parameters<typeof registerUrlMetadataRoutes>[0]);
+      registerPushRoutes(apiV1 as unknown as Parameters<typeof registerPushRoutes>[0], opts.push);
       registerToolsRoutes(apiV1 as unknown as Parameters<typeof registerToolsRoutes>[0], core);
       registerMcpRoutes(apiV1 as unknown as Parameters<typeof registerMcpRoutes>[0], core);
       registerMcpEntriesRoutes(apiV1 as unknown as Parameters<typeof registerMcpEntriesRoutes>[0], core);
