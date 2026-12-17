@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { IAtomicDocumentStore } from '@moonshot-ai/agent-core-v2/persistence/interface/atomicDocumentStore';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import {
   decryptPushPayloadForTest,
@@ -91,6 +91,7 @@ describe('PushNotifier', () => {
   let ua: ReturnType<typeof makeUa>;
   let sent: { url: string; body: Uint8Array; headers: Record<string, string> }[];
   let responder: (url: string) => { status: number };
+  let infoLog: Mock<(obj: unknown, msg: string) => void>;
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'kimi-push-notify-'));
@@ -103,6 +104,7 @@ describe('PushNotifier', () => {
       display_name: 'Smartbox AI •mark',
     });
     sent = [];
+    infoLog = vi.fn<(obj: unknown, msg: string) => void>();
     responder = () => ({ status: 201 });
   });
 
@@ -115,6 +117,7 @@ describe('PushNotifier', () => {
       store,
       getVapid: async () => ({ ...generateVapidKeyPair(), subject: 'mailto:x@y.z' }),
       sessionTitle: async () => 'Session Titel',
+      logger: { info: infoLog, warn: () => {} },
       fetchImpl: (async (url: string, init: RequestInit) => {
         sent.push({
           url: String(url),
@@ -131,6 +134,10 @@ describe('PushNotifier', () => {
     await notifier.notify({ sessionId: 'session_1', kind: 'complete' });
 
     expect(sent).toHaveLength(1);
+    expect(infoLog).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 201, kind: 'complete', sessionId: 'session_1' }),
+      'web push sent',
+    );
     const json = JSON.parse(
       decryptPushPayloadForTest(ua.d, ua.rawPublic, Buffer.from(ua.keys.auth, 'base64url'), Buffer.from(sent[0]!.body)),
     );

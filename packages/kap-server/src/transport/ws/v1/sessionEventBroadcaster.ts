@@ -90,6 +90,7 @@ export type EventEnvelope = PushEvent & { readonly event_created_at: string };
 export interface BroadcastLogger {
   warn(obj: unknown, msg: string): void;
   error?(obj: unknown, msg: string): void;
+  info?(obj: unknown, msg: string): void;
 }
 
 export type BroadcastDelivery = 'subscription' | 'immediate';
@@ -667,7 +668,13 @@ export class SessionEventBroadcaster {
     } else {
       return;
     }
-    if (this.hasLiveTargets(sessionId)) return;
+    if (this.hasLiveTargets(sessionId)) {
+      this.opts.logger?.info?.(
+        { sessionId, kind, liveTargets: true },
+        'web push suppressed: session has live subscribers',
+      );
+      return;
+    }
     try {
       notify({ sessionId, kind });
     } catch (error) {

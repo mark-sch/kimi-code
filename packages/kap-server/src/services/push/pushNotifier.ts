@@ -78,6 +78,10 @@ export class PushNotifier {
           vapid,
           { fetchImpl: this.opts.fetchImpl, ttlSeconds: this.opts.ttlSeconds },
         );
+        this.opts.logger?.info?.(
+          { sessionId: event.sessionId, kind: event.kind, endpointHost: safeHost(sub.endpoint), status: result.status },
+          'web push sent',
+        );
         if (result.status === 404 || result.status === 410) {
           await this.opts.store.removeByEndpoint(sub.endpoint);
         }
