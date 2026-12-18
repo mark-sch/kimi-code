@@ -505,7 +505,8 @@ export class SessionEventBroadcaster {
       if (existing.detached === true) this.reattachSession(sessionId);
       return existing.detached === true ? undefined : existing;
     }
-    if (getLiveSessionById(this.opts.core.accessor, sessionId) === undefined) return undefined;
+    const handle = getLiveSessionById(this.opts.core.accessor, sessionId);
+    if (handle === undefined) return undefined;
     const state: SessionState = {
       sessionId,
       targets: new Map(),
@@ -513,6 +514,9 @@ export class SessionEventBroadcaster {
       knownInteractions: new Map(),
     };
     this.sessions.set(sessionId, state);
+    if (!this.workTrackers.has(sessionId)) {
+      this.trackWork(sessionId, handle);
+    }
     this.attachInteractions(sessionId, state);
     this.attachAgentFeeds(sessionId, state);
     return state;

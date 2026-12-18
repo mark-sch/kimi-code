@@ -3072,13 +3072,15 @@ describe('SessionEventBroadcaster web push', () => {
   let managerEvents: FakeManagerEvents;
   let core: Scope;
   let bc: SessionEventBroadcaster;
+  let bus: FakeEventBus;
   let pushEvents: { sessionId: string; kind: string }[];
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'kimi-broadcaster-push-'));
     sessions = new Map();
     managerEvents = new FakeManagerEvents();
-    core = makeCore(sessions, new FakeEventBus(), {}, managerEvents);
+    bus = new FakeEventBus();
+    core = makeCore(sessions, bus, {}, managerEvents);
     pushEvents = [];
     bc = new SessionEventBroadcaster({
       core,
@@ -3107,6 +3109,26 @@ describe('SessionEventBroadcaster web push', () => {
     await settle();
     main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'completed' }));
     await vi.waitFor(() => expect(pushEvents).toEqual([{ sessionId: 's1', kind: 'complete' }]));
+  });
+
+  it('pushes a completed turn for a session that only arrives over the core event bus', async () => {
+    const lc = new FakeLifecycle('s-bridged');
+    sessions.set('s-bridged', lc);
+    const main = lc.addAgent('main');
+    bus.emit({
+      type: 'event.session.created',
+      payload: {
+        agentId: 'main',
+        sessionId: 's-bridged',
+        session: { ...sessionInfo('s-bridged') },
+      },
+    });
+    const { target } = collectingTarget();
+    await bc.subscribe('s-bridged', target, ['main']);
+    main.bus.emit(agentEvent('turn.started', { turnId: 1 }));
+    await settle();
+    main.bus.emit(agentEvent('turn.ended', { turnId: 1, reason: 'completed' }));
+    await vi.waitFor(() => expect(pushEvents).toEqual([{ sessionId: 's-bridged', kind: 'complete' }]));
   });
 
   it('pushes even while a target subscribes to the session', async () => {
